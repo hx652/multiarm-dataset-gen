@@ -8,4 +8,4 @@ RUN /opt/venv/bin/pip install --no-cache-dir \
         ruff \
         scipy \
         trimesh \
-        viser
+        "viser==1.1.1"
