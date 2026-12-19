@@ -7,13 +7,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from dataclasses import dataclass
 from typing import Literal
 
 import multiarm_world as mw
 import numpy as np
 
-from .config import Recipe, RegionSpec, RgbaColor
+from .config import (
+    AlternatingTaskSpec,
+    BoxObstacleTemplate,
+    PoolRandomTaskSpec,
+    Recipe,
+    RegionSpec,
+    RgbaColor,
+    WeightedRegionRef,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +80,59 @@ class SamplePlan:
     alternating_start_phases: dict[str, int]
 
 
+def _pick_weighted_region(
+    pool: list[WeightedRegionRef],
+    rng: np.random.Generator,
+) -> str:
+    if len(pool) == 1:
+        return pool[0].region_id
+    weights = np.array([ref.weight for ref in pool], dtype=np.float64)
+    probs = weights / weights.sum()
+    idx = int(rng.choice(len(pool), p=probs))
+    return pool[idx].region_id
+
+
+def _quat_mul(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def _quat_normalize(q: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    norm = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if norm == 0.0 or not math.isfinite(norm):
+        raise ValueError(f"Cannot normalize invalid quaternion: {q!r}")
+    return (q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm)
+
+
+def _quat_from_axis_angle(
+    axis: tuple[float, float, float],
+    angle_rad: float,
+) -> tuple[float, float, float, float]:
+    half = 0.5 * angle_rad
+    s = math.sin(half)
+    c = math.cos(half)
+    return (axis[0] * s, axis[1] * s, axis[2] * s, c)
+
+
+def _quat_from_rpy(
+    roll_rad: float, pitch_rad: float, yaw_rad: float
+) -> tuple[float, float, float, float]:
+    """Extrinsic XYZ / intrinsic ZYX roll-pitch-yaw to (x, y, z, w) quaternion."""
+    qx = _quat_from_axis_angle((1.0, 0.0, 0.0), roll_rad)
+    qy = _quat_from_axis_angle((0.0, 1.0, 0.0), pitch_rad)
+    qz = _quat_from_axis_angle((0.0, 0.0, 1.0), yaw_rad)
+    return _quat_normalize(_quat_mul(_quat_mul(qz, qy), qx))
+
+
 def make_rng(key: SubstreamKey) -> np.random.Generator:
     """Create a deterministic ``numpy.random.Generator`` from ``key`` via SHA-256.
 
@@ -85,7 +149,38 @@ def make_rng(key: SubstreamKey) -> np.random.Generator:
         独立子流。
       - 负数索引或空字符串字段抛出 ``ValueError``。
     """
-    raise NotImplementedError
+    # Input validation
+    if key.master_seed < 0:
+        raise ValueError(f"master_seed must be >= 0, got {key.master_seed!r}")
+    if key.sample_idx < 0:
+        raise ValueError(f"sample_idx must be >= 0, got {key.sample_idx!r}")
+    if key.attempt_idx < 0:
+        raise ValueError(f"attempt_idx must be >= 0, got {key.attempt_idx!r}")
+    for field_name, field_value in (
+        ("scene_id", key.scene_id),
+        ("tier", key.tier),
+        ("split", key.split),
+        ("substream", key.substream),
+    ):
+        if not field_value:
+            raise ValueError(f"{field_name} must be non-empty")
+
+    payload = json.dumps(
+        [
+            key.master_seed,
+            key.scene_id,
+            key.tier,
+            key.split,
+            key.sample_idx,
+            key.attempt_idx,
+            key.substream,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    seed = int.from_bytes(digest, "big")
+    return np.random.default_rng(seed)
 
 
 def draw_plan(
@@ -123,7 +218,111 @@ def draw_plan(
       - 非法参数（``num_goals < 1``、``sample_idx < 0``、``master_seed < 0`` 或空
         ``tier`` / ``split``）抛出 ``ValueError``。
     """
-    raise NotImplementedError
+    # Input validation
+    if master_seed < 0:
+        raise ValueError(f"master_seed must be >= 0, got {master_seed!r}")
+    if sample_idx < 0:
+        raise ValueError(f"sample_idx must be >= 0, got {sample_idx!r}")
+    if num_goals < 1:
+        raise ValueError(f"num_goals must be >= 1, got {num_goals!r}")
+    if not tier:
+        raise ValueError("tier must be non-empty")
+    if not split:
+        raise ValueError("split must be non-empty")
+
+    sample_id = f"{recipe.scene_id}__{tier}__{split}__{sample_idx:04d}"
+
+    # 1. Sample-level locked obstacles (count, template, dimensions)
+    obs_rng = make_rng(
+        SubstreamKey(
+            master_seed=master_seed,
+            scene_id=recipe.scene_id,
+            tier=tier,
+            split=split,
+            sample_idx=sample_idx,
+            attempt_idx=0,
+            substream="obstacles_plan",
+        )
+    )
+    k_min, k_max = recipe.extra_obstacles.count_range
+    obstacles_list: list[PlannedObstacle] = []
+    if k_max > 0:
+        templates = recipe.extra_obstacles.templates
+        weights = np.array([tmpl.weight for tmpl in templates], dtype=np.float64)
+        probs = weights / weights.sum()
+        k = int(obs_rng.integers(k_min, k_max + 1))
+        for obs_idx in range(k):
+            tmpl_idx = int(obs_rng.choice(len(templates), p=probs))
+            tmpl = templates[tmpl_idx]
+            if isinstance(tmpl, BoxObstacleTemplate):
+                dims: tuple[float, ...] = (
+                    float(obs_rng.uniform(*tmpl.size_x_range_m)),
+                    float(obs_rng.uniform(*tmpl.size_y_range_m)),
+                    float(obs_rng.uniform(*tmpl.size_z_range_m)),
+                )
+            else:
+                dims = (
+                    float(obs_rng.uniform(*tmpl.radius_range_m)),
+                    float(obs_rng.uniform(*tmpl.length_range_m)),
+                )
+            obstacles_list.append(
+                PlannedObstacle(
+                    obstacle_id=f"obs_{obs_idx}",
+                    template_name=tmpl.name,
+                    shape=tmpl.shape,
+                    dimensions_m=dims,
+                    rgba=tmpl.rgba,
+                )
+            )
+
+    # 2. Sample-level locked arm region sequences and alternating start phases
+    seq_rng = make_rng(
+        SubstreamKey(
+            master_seed=master_seed,
+            scene_id=recipe.scene_id,
+            tier=tier,
+            split=split,
+            sample_idx=sample_idx,
+            attempt_idx=0,
+            substream="sequence",
+        )
+    )
+    arm_region_sequences: dict[str, tuple[str, ...]] = {}
+    alternating_start_phases: dict[str, int] = {}
+    for arm_id in sorted(recipe.arm_tasks.keys()):
+        task = recipe.arm_tasks[arm_id]
+        seq: list[str] = []
+        if isinstance(task, PoolRandomTaskSpec):
+            if task.avoid_consecutive_same:
+                pool = task.pool
+                prev_idx = int(seq_rng.integers(0, len(pool)))
+                seq.append(pool[prev_idx].region_id)
+                for _ in range(1, num_goals):
+                    offset = int(seq_rng.integers(0, len(pool) - 1))
+                    next_idx = offset if offset < prev_idx else offset + 1
+                    seq.append(pool[next_idx].region_id)
+                    prev_idx = next_idx
+            else:
+                for _ in range(num_goals):
+                    seq.append(_pick_weighted_region(task.pool, seq_rng))
+        elif isinstance(task, AlternatingTaskSpec):
+            phase = int(seq_rng.integers(0, 2))
+            alternating_start_phases[arm_id] = phase
+            for step in range(num_goals):
+                pool = task.pool_a if (phase + step) % 2 == 0 else task.pool_b
+                seq.append(_pick_weighted_region(pool, seq_rng))
+        arm_region_sequences[arm_id] = tuple(seq)
+
+    return SamplePlan(
+        sample_id=sample_id,
+        scene_id=recipe.scene_id,
+        tier=tier,
+        split=split,
+        sample_idx=sample_idx,
+        obstacles=tuple(obstacles_list),
+        arm_region_sequences=arm_region_sequences,
+        alternating_start_phases=alternating_start_phases,
+    )
 
 
 def sample_region_pose(region: RegionSpec, rng: np.random.Generator) -> mw.Pose:
@@ -147,4 +346,27 @@ def sample_region_pose(region: RegionSpec, rng: np.random.Generator) -> mw.Pose:
       - ``yaw_deg_range[0] == yaw_deg_range[1]`` 时偏航取定值。
       - 返回的 ``Pose.quat_xyzw`` 范数满足 ``multiarm_world.QUATERNION_NORM_TOLERANCE``。
     """
-    raise NotImplementedError
+    xyz = [
+        lo if lo == hi else float(rng.uniform(lo, hi))
+        for lo, hi in zip(region.box_min_m, region.box_max_m, strict=True)
+    ]
+
+    roll_rad, pitch_rad, yaw_nom_rad = (math.radians(v) for v in region.nominal_rpy_deg)
+    q_nom = _quat_from_rpy(roll_rad, pitch_rad, yaw_nom_rad)
+
+    yaw_lo, yaw_hi = region.yaw_deg_range
+    yaw_deg = yaw_lo if yaw_lo == yaw_hi else float(rng.uniform(yaw_lo, yaw_hi))
+    q_yaw = _quat_from_axis_angle((0.0, 0.0, 1.0), math.radians(yaw_deg))
+
+    if region.tilt_max_deg == 0.0:
+        q_tilt: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+    else:
+        cos_max = math.cos(math.radians(region.tilt_max_deg))
+        cos_tilt = max(-1.0, min(1.0, float(rng.uniform(cos_max, 1.0))))
+        tilt_rad = math.acos(cos_tilt)
+        azimuth_rad = float(rng.uniform(0.0, 2.0 * math.pi))
+        tilt_axis = (-math.sin(azimuth_rad), math.cos(azimuth_rad), 0.0)
+        q_tilt = _quat_from_axis_angle(tilt_axis, tilt_rad)
+
+    q_final = _quat_normalize(_quat_mul(_quat_mul(q_nom, q_tilt), q_yaw))
+    return mw.Pose(xyz=xyz, quat_xyzw=q_final)

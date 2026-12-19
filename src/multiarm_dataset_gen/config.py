@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 FloatRange = tuple[float, float]
@@ -572,6 +573,49 @@ class Suite(_StrictModel):
 # ---------------------------------------------------------------------------
 
 
+class _StrictSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate keys within any mapping."""
+
+
+def _construct_unique_mapping(
+    loader: _StrictSafeLoader, node: yaml.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"Duplicate YAML key: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_StrictSafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
+def _load_yaml_mapping(path: Path | str) -> tuple[Path, dict[str, Any]]:
+    resolved_path = Path(path).resolve()
+    raw = resolved_path.read_text(encoding="utf-8")
+    try:
+        data = yaml.load(raw, Loader=_StrictSafeLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML syntax in {resolved_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Top-level YAML value in {resolved_path} must be a mapping, got {type(data).__name__}"
+        )
+    return resolved_path, data
+
+
+def _resolve_relative_path(raw_path: str, base_dir: Path) -> str:
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = base_dir / candidate
+    return str(candidate.resolve())
+
+
 def load_recipe(path: Path | str) -> Recipe:
     """Load and validate a ``Recipe`` YAML file from disk.
 
@@ -588,7 +632,10 @@ def load_recipe(path: Path | str) -> Recipe:
       - 任何字段类型、取值范围或跨字段校验失败（如非等权 ``avoid_consecutive_same``、
         不支持的障碍形状或非 ``bottom`` 锚点）时抛出 ``pydantic.ValidationError``。
     """
-    raise NotImplementedError
+    resolved_path, data = _load_yaml_mapping(path)
+    recipe = Recipe.model_validate(data)
+    scene_abs = _resolve_relative_path(recipe.scene, resolved_path.parent)
+    return recipe.model_copy(update={"scene": scene_abs})
 
 
 def load_suite(path: Path | str) -> Suite:
@@ -607,4 +654,9 @@ def load_suite(path: Path | str) -> Suite:
       - 任何字段校验失败（如空 ``tiers`` / ``splits`` / ``recipes`` 或负 ``master_seed``）
         时抛出 ``pydantic.ValidationError``。
     """
-    raise NotImplementedError
+    resolved_path, data = _load_yaml_mapping(path)
+    suite = Suite.model_validate(data)
+    resolved_recipes = [
+        _resolve_relative_path(item, resolved_path.parent) for item in suite.recipes
+    ]
+    return suite.model_copy(update={"recipes": resolved_recipes})
