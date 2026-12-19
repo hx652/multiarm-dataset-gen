@@ -276,6 +276,34 @@ def _validate_output_dir(
         )
 
 
+def _find_lexical_inside_output(lexical_trace: Path, resolved_out: Path) -> Path | None:
+    """Return ``lexical_trace`` relative to ``resolved_out`` before following internal symlinks."""
+    if lexical_trace.is_relative_to(resolved_out):
+        return lexical_trace.relative_to(resolved_out)
+    for ancestor in lexical_trace.parents:
+        try:
+            if ancestor.resolve() == resolved_out:
+                return lexical_trace.relative_to(ancestor)
+        except OSError:
+            continue
+    return None
+
+
+def _check_no_symlinks_under(base: Path, rel: Path) -> None:
+    current = base
+    for part in rel.parts:
+        if part == ".":
+            continue
+        if part == "..":
+            break
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(
+                "Diagnostic trace path must not traverse symlinks inside output directory: "
+                f"{current}"
+            )
+
+
 def _validate_trace_out_path(
     trace_path: str | Path,
     *,
@@ -308,6 +336,30 @@ def _validate_trace_out_path(
             )
     if output_dir is not None:
         resolved_out = output_dir.resolve()
+        # Check unnormalized path first so `traces/symlink/../escape.json` cannot
+        # bypass symlink detection via lexical normalization.
+        unnormalized_abs = raw_path if raw_path.is_absolute() else Path.cwd() / raw_path
+        unnorm_rel = _find_lexical_inside_output(unnormalized_abs, resolved_out)
+        if unnorm_rel is not None:
+            _check_no_symlinks_under(resolved_out, unnorm_rel)
+
+        # Classify internal-vs-external using the lexical path before following any
+        # symlinks inside output_dir.
+        lexical_trace = Path(os.path.normpath(os.path.abspath(raw_path)))
+        lexical_rel = _find_lexical_inside_output(lexical_trace, resolved_out)
+        if lexical_rel is not None:
+            if lexical_rel == Path("."):
+                raise ValueError(
+                    f"Diagnostic trace path {raw_path} must not equal output directory "
+                    f"{output_dir}."
+                )
+            _check_no_symlinks_under(resolved_out, lexical_rel)
+            if lexical_rel.parts[0] != "traces" or len(lexical_rel.parts) < 2:
+                raise ValueError(
+                    f"Diagnostic trace path {raw_path} inside output_dir must be placed "
+                    f"strictly under {resolved_out / 'traces'}."
+                )
+
         if resolved_trace == resolved_out:
             raise ValueError(
                 f"Diagnostic trace path {raw_path} must not equal output directory {output_dir}."
@@ -788,7 +840,9 @@ def _infer_view_mode(target: Path) -> ViewMode:
             doc = yaml.safe_load(target.read_text(encoding="utf-8"))
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid YAML in {target}: {exc}") from exc
-        if isinstance(doc, dict) and "recipe_version" in doc:
+        if isinstance(doc, dict) and (
+            "recipe_version" in doc or ("scene" in doc and "regions" in doc)
+        ):
             return ViewMode.RECIPE
     return ViewMode.SAMPLE
 
