@@ -23,8 +23,18 @@ from .config import (
     ObjectPerturbationSpec,
     Recipe,
     SamplingBudgets,
+    _validate_identifier,
 )
-from .sampling import PlannedObstacle, SamplePlan, SubstreamKey, make_rng, sample_region_pose
+from .sampling import (
+    PlannedObstacle,
+    SamplePlan,
+    SubstreamKey,
+    _quat_from_axis_angle,
+    _quat_mul,
+    _quat_normalize,
+    make_rng,
+    sample_region_pose,
+)
 from .trace import (
     GoalOutcomeBucket,
     GoalTrial,
@@ -44,28 +54,8 @@ _BUCKET_TIE_ORDER: dict[GoalOutcomeBucket, int] = {
 }
 
 
-def _quat_mul(
-    a: tuple[float, float, float, float],
-    b: tuple[float, float, float, float],
-) -> tuple[float, float, float, float]:
-    ax, ay, az, aw = a
-    bx, by, bz, bw = b
-    return (
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    )
-
-
 def _quat_from_yaw(yaw_rad: float) -> tuple[float, float, float, float]:
-    half = 0.5 * yaw_rad
-    return (0.0, 0.0, math.sin(half), math.cos(half))
-
-
-def _quat_normalize(q: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
-    norm = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
-    return (q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm)
+    return _quat_from_axis_angle((0.0, 0.0, 1.0), yaw_rad)
 
 
 def _to_vec3(arr: np.ndarray) -> tuple[float, float, float]:
@@ -283,8 +273,11 @@ def _attribute_all_colliding(
             neighbor_counts[neighbor_id] += 1
 
     if not bucket_counts:
-        # Defensive fallback if numeric boundary yields None; classify as self-collision.
-        return (GoalOutcomeBucket.SELF_COLLISION, None, None)
+        raise RuntimeError(
+            f"Inconsistent collision query: check_single_arm_batch reported collision for arm "
+            f"{arm_info.id!r}, but first_single_arm_proximity returned None for all "
+            f"{candidates_q.shape[0]} candidates"
+        )
 
     winning_bucket = min(
         bucket_counts.keys(),
@@ -319,10 +312,14 @@ def _validate_inputs(
     recipe: Recipe,
     plan: SamplePlan,
     scene_path: Path,
+    rules: mw.ProblemRules,
 ) -> tuple[mw.SceneSpec, mw.WorldModel, dict[str, tuple[np.ndarray, np.ndarray]]]:
-    # Input validation: cross-check scene, recipe, plan, and scene_path consistency.
+    # Input validation: cross-check scene, recipe, plan, rules, and scene_path consistency.
     if not scene_path.is_absolute():
         raise ValueError(f"scene_path must be absolute, got {scene_path!r}")
+    _validate_identifier(recipe.scene_id, "scene_id")
+    _validate_identifier(plan.tier, "tier")
+    _validate_identifier(plan.split, "split")
     if scene_model.scene_id != recipe.scene_id or recipe.scene_id != plan.scene_id:
         raise ValueError(
             f"scene_id mismatch: scene_model={scene_model.scene_id!r}, "
@@ -347,15 +344,34 @@ def _validate_inputs(
             f"plan.arm_region_sequences must match scene arms exactly "
             f"(expected={sorted(scene_arm_set)}, got={sorted(plan_arm_set)})"
         )
+    seq_lengths: set[int] = set()
     for arm_id, seq in plan.arm_region_sequences.items():
+        if not seq:
+            raise ValueError(f"plan.arm_region_sequences[{arm_id!r}] must be non-empty")
+        seq_lengths.add(len(seq))
         for region_id in seq:
             if region_id not in recipe.regions:
                 raise ValueError(
                     f"plan.arm_region_sequences[{arm_id!r}] references unknown "
                     f"region_id {region_id!r}"
                 )
+    if len(seq_lengths) > 1:
+        raise ValueError(
+            f"plan.arm_region_sequences must have equal length across all arms, "
+            f"got lengths={sorted(seq_lengths)}"
+        )
 
     scene_obj_ids = {obj.id for obj in nominal_spec.objects}
+    seen_obs_ids: set[str] = set()
+    for obs in plan.obstacles:
+        if obs.obstacle_id in scene_obj_ids:
+            raise ValueError(
+                f"planned obstacle_id {obs.obstacle_id!r} conflicts with base scene object"
+            )
+        if obs.obstacle_id in seen_obs_ids:
+            raise ValueError(f"duplicate planned obstacle_id {obs.obstacle_id!r}")
+        seen_obs_ids.add(obs.obstacle_id)
+
     for obj_id, pert in recipe.object_perturbations.items():
         if obj_id not in scene_obj_ids:
             raise ValueError(
@@ -383,15 +399,169 @@ def _validate_inputs(
                 f"regions[{region_id!r}].parent references unknown object_id {region.parent!r}"
             )
 
+    # Validate ProblemRules structure and home tolerances against actual joint kinds.
+    if not math.isfinite(rules.position_tolerance_m) or rules.position_tolerance_m <= 0.0:
+        raise ValueError(
+            f"rules.position_tolerance_m must be finite and > 0, got {rules.position_tolerance_m!r}"
+        )
+    if not math.isfinite(rules.orientation_tolerance_rad) or rules.orientation_tolerance_rad <= 0.0:
+        raise ValueError(
+            "rules.orientation_tolerance_rad must be finite and > 0, "
+            f"got {rules.orientation_tolerance_rad!r}"
+        )
+    if rules.home_joint_tolerance_rad is not None and (
+        not math.isfinite(rules.home_joint_tolerance_rad)
+        or rules.home_joint_tolerance_rad <= 0.0
+    ):
+        raise ValueError(
+            "rules.home_joint_tolerance_rad must be finite and > 0, "
+            f"got {rules.home_joint_tolerance_rad!r}"
+        )
+    if rules.home_joint_tolerance_m is not None and (
+        not math.isfinite(rules.home_joint_tolerance_m) or rules.home_joint_tolerance_m <= 0.0
+    ):
+        raise ValueError(
+            "rules.home_joint_tolerance_m must be finite and > 0, "
+            f"got {rules.home_joint_tolerance_m!r}"
+        )
+
     nominal_world = scene_model.instantiate()
+    has_angular = False
+    has_linear = False
     initial_q_specs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for arm_id in scene_arm_ids:
         arm_info = nominal_world.arm(arm_id)
+        for joint in arm_info.active_joints:
+            if joint.kind in (mw.JointKind.REVOLUTE, mw.JointKind.CONTINUOUS):
+                has_angular = True
+            elif joint.kind == mw.JointKind.PRISMATIC:
+                has_linear = True
         initial_q_specs[arm_id] = _resolve_arm_initial_q(
             recipe.initial_q, arm_id, arm_info.robot_id, arm_info.dof
         )
 
+    if rules.return_home:
+        if has_angular and rules.home_joint_tolerance_rad is None:
+            raise ValueError(
+                "rules.home_joint_tolerance_rad is required when return_home=True "
+                "for arms with revolute/continuous joints"
+            )
+        if has_linear and rules.home_joint_tolerance_m is None:
+            raise ValueError(
+                "rules.home_joint_tolerance_m is required when return_home=True "
+                "for arms with prismatic joints"
+            )
+
     return nominal_spec, nominal_world, initial_q_specs
+
+
+def _place_obstacles(
+    scene_model: mw.SceneModel,
+    recipe: Recipe,
+    plan: SamplePlan,
+    overrides: dict[str, mw.Pose],
+    nominal_poses: dict[str, mw.Pose],
+    budgets: SamplingBudgets,
+    master_seed: int,
+    attempt_idx: int,
+) -> tuple[bool, int | None, list[tuple[PlannedObstacle, mw.ObjectSpec]]]:
+    """Whole-batch extra obstacle placement preserving locked count and dimensions."""
+    if not plan.obstacles:
+        return True, None, []
+
+    assert recipe.extra_obstacles.placement is not None
+    placement = recipe.extra_obstacles.placement
+    place_rng = make_rng(
+        SubstreamKey(
+            master_seed=master_seed,
+            scene_id=recipe.scene_id,
+            tier=plan.tier,
+            split=plan.split,
+            sample_idx=plan.sample_idx,
+            attempt_idx=attempt_idx,
+            substream="obstacle_placement",
+        )
+    )
+    parent_pose = (
+        mw.Pose()
+        if placement.parent == "world"
+        else overrides.get(placement.parent, nominal_poses[placement.parent])
+    )
+    obs_retries = 0
+    for _batch_attempt in range(budgets.max_obstacle_placement_retries):
+        batch_pairs: list[tuple[PlannedObstacle, mw.ObjectSpec]] = []
+        batch_objects: list[mw.ObjectSpec] = []
+        order = [int(i) for i in place_rng.permutation(len(plan.obstacles))]
+        batch_ok = True
+        for obs_idx in order:
+            planned = plan.obstacles[obs_idx]
+            local_z = placement.surface_z_m + 0.5 * _obstacle_height(planned)
+            x = float(place_rng.uniform(*placement.x_range_m))
+            y = float(place_rng.uniform(*placement.y_range_m))
+            yaw_rad = math.radians(float(place_rng.uniform(*placement.yaw_deg_range)))
+            local_pose = mw.Pose(xyz=[x, y, local_z], quat_xyzw=_quat_from_yaw(yaw_rad))
+            candidate_obj = _make_obstacle_spec(planned, parent_pose @ local_pose)
+            cand_world = scene_model.instantiate(
+                pose_overrides=mw.PoseOverrides(objects=overrides),
+                extra_obstacles=[*batch_objects, candidate_obj],
+            )
+            cand_query = cand_world.create_query()
+            if cand_query.check_fixed_penetration(
+                budgets.fixed_penetration_tolerance_m,
+                involving=[mw.ObjectRef(planned.obstacle_id)],
+            ):
+                batch_ok = False
+                break
+            batch_pairs.append((planned, candidate_obj))
+            batch_objects.append(candidate_obj)
+        if batch_ok:
+            return True, obs_retries, batch_pairs
+        obs_retries += 1
+    return False, obs_retries, []
+
+
+def _evaluate_goal_proposal(
+    world: mw.WorldModel,
+    query: mw.WorldQuery,
+    arm_info: mw.ArmInfo,
+    initial_q: np.ndarray,
+    world_pose: mw.Pose,
+    budgets: SamplingBudgets,
+    dls_options: mw.DlsIkOptions,
+    ik_rng: np.random.Generator,
+) -> tuple[GoalOutcomeBucket, str | None, str | None, int, int]:
+    """Solve IK and run neutral static collision check for a single goal pose proposal."""
+    if arm_info.supports_analytic_ik:
+        raw_solutions = query.ik_analytic(arm_info, world_pose, reference_q=initial_q)
+        valid_list = [
+            raw_solutions[i]
+            for i in range(raw_solutions.shape[0])
+            if world.within_position_limits(arm_info, raw_solutions[i])
+        ]
+    else:
+        seeds_q = _sample_dls_seeds(arm_info, budgets.dls_ik_seeds, ik_rng)
+        dls_res = query.ik_dls_batch(arm_info, world_pose, seeds_q, dls_options)
+        valid_list = [
+            dls_res.q[i]
+            for i in range(dls_res.q.shape[0])
+            if bool(dls_res.converged[i]) and world.within_position_limits(arm_info, dls_res.q[i])
+        ]
+
+    ik_count = len(valid_list)
+    if ik_count == 0:
+        return (GoalOutcomeBucket.IK_NO_SOLUTION, None, None, 0, 0)
+
+    candidates_q = np.asarray(valid_list, dtype=np.float64)
+    # Neutral static check only: do NOT pass fixed_arms.
+    colliding_mask = query.check_single_arm_batch(arm_info, candidates_q)
+    feasible_count = int(np.count_nonzero(~colliding_mask))
+    if feasible_count > 0:
+        return (GoalOutcomeBucket.PASSED, None, None, ik_count, feasible_count)
+
+    win_bucket, win_obj, win_neighbor = _attribute_all_colliding(
+        world, query, arm_info, candidates_q
+    )
+    return (win_bucket, win_obj, win_neighbor, ik_count, 0)
 
 
 def generate_one(
@@ -469,7 +639,7 @@ def generate_one(
     """
     scene_path = Path(scene_path)
     nominal_spec, _nominal_world, initial_q_specs = _validate_inputs(
-        scene_model, recipe, plan, scene_path
+        scene_model, recipe, plan, scene_path, rules
     )
     scene_arm_ids = [arm.id for arm in nominal_spec.arms]
     nominal_poses = {obj.id: obj.pose for obj in nominal_spec.objects}
@@ -533,63 +703,16 @@ def generate_one(
                 continue
 
         # 1b. Extra obstacle whole-batch placement on supporting surface (anchor: bottom)
-        obs_retries = 0
-        placed_pairs: list[tuple[PlannedObstacle, mw.ObjectSpec]] = []
-        placed_objects: list[mw.ObjectSpec] = []
-        obs_ok = True
-        if plan.obstacles:
-            assert recipe.extra_obstacles.placement is not None
-            placement = recipe.extra_obstacles.placement
-            place_rng = make_rng(
-                SubstreamKey(
-                    master_seed=master_seed,
-                    scene_id=recipe.scene_id,
-                    tier=plan.tier,
-                    split=plan.split,
-                    sample_idx=plan.sample_idx,
-                    attempt_idx=attempt_idx,
-                    substream="obstacle_placement",
-                )
-            )
-            parent_pose = (
-                mw.Pose()
-                if placement.parent == "world"
-                else overrides.get(placement.parent, nominal_poses[placement.parent])
-            )
-            obs_ok = False
-            for _batch_attempt in range(budgets.max_obstacle_placement_retries):
-                batch_pairs: list[tuple[PlannedObstacle, mw.ObjectSpec]] = []
-                batch_objects: list[mw.ObjectSpec] = []
-                order = [int(i) for i in place_rng.permutation(len(plan.obstacles))]
-                batch_ok = True
-                for obs_idx in order:
-                    planned = plan.obstacles[obs_idx]
-                    local_z = placement.surface_z_m + 0.5 * _obstacle_height(planned)
-                    x = float(place_rng.uniform(*placement.x_range_m))
-                    y = float(place_rng.uniform(*placement.y_range_m))
-                    yaw_rad = math.radians(float(place_rng.uniform(*placement.yaw_deg_range)))
-                    local_pose = mw.Pose(xyz=[x, y, local_z], quat_xyzw=_quat_from_yaw(yaw_rad))
-                    candidate_obj = _make_obstacle_spec(planned, parent_pose @ local_pose)
-                    cand_world = scene_model.instantiate(
-                        pose_overrides=mw.PoseOverrides(objects=overrides),
-                        extra_obstacles=[*batch_objects, candidate_obj],
-                    )
-                    cand_query = cand_world.create_query()
-                    if cand_query.check_fixed_penetration(
-                        budgets.fixed_penetration_tolerance_m,
-                        involving=[mw.ObjectRef(planned.obstacle_id)],
-                    ):
-                        batch_ok = False
-                        break
-                    batch_pairs.append((planned, candidate_obj))
-                    batch_objects.append(candidate_obj)
-                if batch_ok:
-                    placed_pairs = batch_pairs
-                    placed_objects = batch_objects
-                    obs_ok = True
-                    break
-                obs_retries += 1
-
+        obs_ok, obs_retries, placed_pairs = _place_obstacles(
+            scene_model,
+            recipe,
+            plan,
+            overrides,
+            nominal_poses,
+            budgets,
+            master_seed,
+            attempt_idx,
+        )
         if not obs_ok:
             world_trials.append(
                 WorldTrial(
@@ -603,14 +726,29 @@ def generate_one(
             )
             continue
 
+        placed_objects = [obj_spec for _, obj_spec in placed_pairs]
         placed_obs_records = _serialize_placed_obstacles(placed_pairs)
 
-        # 2. Final complete world + joint initial_q clearance check
+        # 2. Final complete world + unfiltered Stage A fixed penetration + joint initial_q
         world = scene_model.instantiate(
             pose_overrides=mw.PoseOverrides(objects=overrides),
             extra_obstacles=placed_objects,
         )
         query = world.create_query()
+        if query.check_fixed_penetration(budgets.fixed_penetration_tolerance_m):
+            world_trials.append(
+                WorldTrial(
+                    attempt_idx=attempt_idx,
+                    succeeded=False,
+                    rejection_reason=WorldRejectionReason.FIXED_PENETRATION,
+                    obstacle_placement_retries=obs_retries,
+                    initial_q_retries=None,
+                    pose_overrides_objects=override_records,
+                    extra_obstacles=placed_obs_records,
+                )
+            )
+            continue
+
         compiled_clearance = world.compile_clearance(clearance_policy)
 
         init_rng = make_rng(
@@ -708,73 +846,17 @@ def generate_one(
                     world_xyz = _to_vec3(world_pose.xyz)
                     world_quat = _to_quat4(world_pose.quat_xyzw)
 
-                    if arm_info.supports_analytic_ik:
-                        raw_solutions = query.ik_analytic(
-                            arm_info, world_pose, reference_q=initial_q
+                    win_bucket, win_obj, win_neighbor, ik_count, feasible_count = (
+                        _evaluate_goal_proposal(
+                            world,
+                            query,
+                            arm_info,
+                            initial_q,
+                            world_pose,
+                            budgets,
+                            dls_options,
+                            ik_rng,
                         )
-                        valid_list = [
-                            raw_solutions[i]
-                            for i in range(raw_solutions.shape[0])
-                            if world.within_position_limits(arm_info, raw_solutions[i])
-                        ]
-                    else:
-                        seeds_q = _sample_dls_seeds(arm_info, budgets.dls_ik_seeds, ik_rng)
-                        dls_res = query.ik_dls_batch(arm_info, world_pose, seeds_q, dls_options)
-                        valid_list = [
-                            dls_res.q[i]
-                            for i in range(dls_res.q.shape[0])
-                            if bool(dls_res.converged[i])
-                            and world.within_position_limits(arm_info, dls_res.q[i])
-                        ]
-
-                    ik_count = len(valid_list)
-                    if ik_count == 0:
-                        goal_trials.append(
-                            GoalTrial(
-                                attempt_idx=attempt_idx,
-                                arm_id=arm_id,
-                                goal_idx=goal_idx,
-                                retry_idx=retry_idx,
-                                region_id=region_id,
-                                local_xyz_m=local_xyz,
-                                world_xyz_m=world_xyz,
-                                world_quat_xyzw=world_quat,
-                                bucket=GoalOutcomeBucket.IK_NO_SOLUTION,
-                                ik_solution_count=0,
-                                feasible_ik_count=0,
-                            )
-                        )
-                        continue
-
-                    candidates_q = np.asarray(valid_list, dtype=np.float64)
-                    # Neutral static check only: do NOT pass fixed_arms.
-                    colliding_mask = query.check_single_arm_batch(arm_info, candidates_q)
-                    feasible_count = int(np.count_nonzero(~colliding_mask))
-
-                    if feasible_count > 0:
-                        goal_trials.append(
-                            GoalTrial(
-                                attempt_idx=attempt_idx,
-                                arm_id=arm_id,
-                                goal_idx=goal_idx,
-                                retry_idx=retry_idx,
-                                region_id=region_id,
-                                local_xyz_m=local_xyz,
-                                world_xyz_m=world_xyz,
-                                world_quat_xyzw=world_quat,
-                                bucket=GoalOutcomeBucket.PASSED,
-                                ik_solution_count=ik_count,
-                                feasible_ik_count=feasible_count,
-                            )
-                        )
-                        arm_goals[arm_id].append(
-                            mw.Goal(parent=region.parent, local_pose=local_pose)
-                        )
-                        station_passed = True
-                        break
-
-                    win_bucket, win_obj, win_neighbor = _attribute_all_colliding(
-                        world, query, arm_info, candidates_q
                     )
                     goal_trials.append(
                         GoalTrial(
@@ -790,9 +872,15 @@ def generate_one(
                             colliding_object_id=win_obj,
                             colliding_neighbor_arm_id=win_neighbor,
                             ik_solution_count=ik_count,
-                            feasible_ik_count=0,
+                            feasible_ik_count=feasible_count,
                         )
                     )
+                    if win_bucket == GoalOutcomeBucket.PASSED:
+                        arm_goals[arm_id].append(
+                            mw.Goal(parent=region.parent, local_pose=local_pose)
+                        )
+                        station_passed = True
+                        break
 
                 if not station_passed:
                     failed_arm_id = arm_id
@@ -850,6 +938,7 @@ def generate_one(
             pose_overrides=mw.PoseOverrides(objects=overrides),
             extra_obstacles=placed_objects,
         )
+        mw.validate_problem(world, problem)
         trace = SampleTrace(
             sample_id=plan.sample_id,
             scene_id=plan.scene_id,

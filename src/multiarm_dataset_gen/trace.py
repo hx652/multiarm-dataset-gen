@@ -55,7 +55,8 @@ class PlacedObstacleRecord:
 class GoalOutcomeBucket(StrEnum):
     """Five mutually exclusive outcome buckets for a single goal pose proposal.
 
-    归因优先级（当某次提议存在多个 IK 解且全部碰撞时，取首个碰撞解的静态归因）：
+    归因规则（当某次提议存在多个 IK 解且全部碰撞时，对全部碰撞解执行多数派投票归因；
+    平票时按以下优先级顺序取胜）：
       1. ``IK_NO_SOLUTION``：无任何运动学 IK 解收敛/存在。
       2. ``SELF_COLLISION``：IK 解存在，但静态校验命中同臂自碰。
       3. ``STATIC_ENV_COLLISION``：IK 解存在，但静态校验命中环境物体碰撞。

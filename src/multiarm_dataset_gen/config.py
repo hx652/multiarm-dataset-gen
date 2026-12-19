@@ -31,6 +31,26 @@ def _validate_range(value: FloatRange, name: str, *, positive_min: bool = False)
     return value
 
 
+def _validate_identifier(value: str, name: str) -> str:
+    if not value:
+        raise ValueError(f"{name} must be non-empty")
+    if "__" in value or "/" in value or "\\" in value or "." in value:
+        raise ValueError(
+            f"{name} must not contain '__', '/', '\\\\', or '.', got {value!r}"
+        )
+    return value
+
+
+def _validate_rgba(value: RgbaColor | None, name: str = "rgba") -> RgbaColor | None:
+    if value is None:
+        return None
+    for idx, elem in enumerate(value):
+        _validate_finite_float(elem, f"{name}[{idx}]")
+        if elem < 0.0 or elem > 1.0:
+            raise ValueError(f"{name}[{idx}] must be in [0, 1], got {elem!r}")
+    return value
+
+
 def _validate_vec3_finite(value: Vec3, name: str) -> Vec3:
     for idx, elem in enumerate(value):
         _validate_finite_float(elem, f"{name}[{idx}]")
@@ -272,6 +292,11 @@ class BoxObstacleTemplate(_StrictModel):
     def _check_weight(cls, value: float) -> float:
         return _validate_finite_float(value, "weight")
 
+    @field_validator("rgba")
+    @classmethod
+    def _check_rgba(cls, value: RgbaColor | None) -> RgbaColor | None:
+        return _validate_rgba(value, "rgba")
+
     @field_validator("size_x_range_m", "size_y_range_m", "size_z_range_m")
     @classmethod
     def _check_sizes(cls, value: FloatRange, info) -> FloatRange:
@@ -292,6 +317,11 @@ class CylinderObstacleTemplate(_StrictModel):
     @classmethod
     def _check_weight(cls, value: float) -> float:
         return _validate_finite_float(value, "weight")
+
+    @field_validator("rgba")
+    @classmethod
+    def _check_rgba(cls, value: RgbaColor | None) -> RgbaColor | None:
+        return _validate_rgba(value, "rgba")
 
     @field_validator("radius_range_m", "length_range_m")
     @classmethod
@@ -409,7 +439,7 @@ class PoolRandomTaskSpec(_StrictModel):
                 raise ValueError("avoid_consecutive_same=True requires at least 2 distinct regions")
             first_weight = self.pool[0].weight
             if not all(
-                math.isclose(item.weight, first_weight, rel_tol=1e-9, abs_tol=1e-12)
+                math.isclose(item.weight, first_weight, rel_tol=1e-9, abs_tol=0.0)
                 for item in self.pool[1:]
             ):
                 raise ValueError(
@@ -457,6 +487,11 @@ class Recipe(_StrictModel):
     extra_obstacles: ExtraObstaclesConfig = Field(default_factory=ExtraObstaclesConfig)
     regions: dict[str, RegionSpec] = Field(min_length=1)
     arm_tasks: dict[str, ArmTaskSpec] = Field(min_length=1)
+
+    @field_validator("scene_id")
+    @classmethod
+    def _check_scene_id(cls, value: str) -> str:
+        return _validate_identifier(value, "scene_id")
 
     @model_validator(mode="after")
     def _validate_cross_references(self) -> Recipe:
@@ -551,8 +586,7 @@ class Suite(_StrictModel):
     @classmethod
     def _check_tiers(cls, value: dict[str, int]) -> dict[str, int]:
         for tier_name, num_goals in value.items():
-            if not tier_name:
-                raise ValueError("tier name must be non-empty")
+            _validate_identifier(tier_name, "tier")
             if num_goals < 1:
                 raise ValueError(f"tiers[{tier_name!r}] must be >= 1, got {num_goals!r}")
         return value
@@ -561,8 +595,7 @@ class Suite(_StrictModel):
     @classmethod
     def _check_splits(cls, value: dict[str, int]) -> dict[str, int]:
         for split_name, count in value.items():
-            if not split_name:
-                raise ValueError("split name must be non-empty")
+            _validate_identifier(split_name, "split")
             if count < 1:
                 raise ValueError(f"splits[{split_name!r}] must be >= 1, got {count!r}")
         return value
@@ -583,7 +616,11 @@ def _construct_unique_mapping(
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
+        try:
+            exists = key in mapping
+        except TypeError as exc:
+            raise ValueError(f"Unhashable YAML mapping key: {key!r}") from exc
+        if exists:
             raise ValueError(f"Duplicate YAML key: {key!r}")
         mapping[key] = loader.construct_object(value_node, deep=deep)
     return mapping

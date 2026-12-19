@@ -24,6 +24,7 @@ from .config import (
     RegionSpec,
     RgbaColor,
     WeightedRegionRef,
+    _validate_identifier,
 )
 
 
@@ -80,14 +81,19 @@ class SamplePlan:
     alternating_start_phases: dict[str, int]
 
 
+def _normalize_weights(weights: list[float]) -> np.ndarray:
+    arr = np.asarray(weights, dtype=np.float64)
+    scaled = arr / float(np.max(arr))
+    return scaled / float(np.sum(scaled))
+
+
 def _pick_weighted_region(
     pool: list[WeightedRegionRef],
     rng: np.random.Generator,
 ) -> str:
     if len(pool) == 1:
         return pool[0].region_id
-    weights = np.array([ref.weight for ref in pool], dtype=np.float64)
-    probs = weights / weights.sum()
+    probs = _normalize_weights([ref.weight for ref in pool])
     idx = int(rng.choice(len(pool), p=probs))
     return pool[idx].region_id
 
@@ -180,7 +186,7 @@ def make_rng(key: SubstreamKey) -> np.random.Generator:
     ).encode("utf-8")
     digest = hashlib.sha256(payload).digest()
     seed = int.from_bytes(digest, "big")
-    return np.random.default_rng(seed)
+    return np.random.Generator(np.random.PCG64(seed))
 
 
 def draw_plan(
@@ -230,6 +236,10 @@ def draw_plan(
     if not split:
         raise ValueError("split must be non-empty")
 
+    _validate_identifier(recipe.scene_id, "scene_id")
+    _validate_identifier(tier, "tier")
+    _validate_identifier(split, "split")
+
     sample_id = f"{recipe.scene_id}__{tier}__{split}__{sample_idx:04d}"
 
     # 1. Sample-level locked obstacles (count, template, dimensions)
@@ -248,8 +258,7 @@ def draw_plan(
     obstacles_list: list[PlannedObstacle] = []
     if k_max > 0:
         templates = recipe.extra_obstacles.templates
-        weights = np.array([tmpl.weight for tmpl in templates], dtype=np.float64)
-        probs = weights / weights.sum()
+        probs = _normalize_weights([tmpl.weight for tmpl in templates])
         k = int(obs_rng.integers(k_min, k_max + 1))
         for obs_idx in range(k):
             tmpl_idx = int(obs_rng.choice(len(templates), p=probs))

@@ -208,17 +208,14 @@ def _axis_distribution(
     if length == 0.0:
         return AxisDistributionStats(spread_ratio=None, histogram_5bin=None)
 
+    edges = np.linspace(lo, hi, 6, dtype=np.float64)
     bins = [0, 0, 0, 0, 0]
-    for val in values:
+    if values:
+        arr = np.asarray(values, dtype=np.float64)
         # Left-closed right-open [a, b), with final bin closed at box_max.
-        if val >= hi:
-            idx = 4
-        elif val <= lo:
-            idx = 0
-        else:
-            idx = int(math.floor(((val - lo) / length) * 5.0))
-            idx = max(0, min(4, idx))
-        bins[idx] += 1
+        bin_indices = np.searchsorted(edges[1:-1], arr, side="right")
+        for idx in bin_indices:
+            bins[int(idx)] += 1
 
     if len(values) < 2:
         spread_ratio: float | None = None
@@ -233,19 +230,34 @@ def _axis_distribution(
     )
 
 
+def _normalized_weights(weights: list[float]) -> list[float]:
+    max_w = max(weights)
+    scaled = [w / max_w for w in weights]
+    total = sum(scaled)
+    return [s / total for s in scaled]
+
+
 def _theoretical_proportions(task: ArmTaskSpec) -> dict[str, float]:
     props: dict[str, float] = defaultdict(float)
     if isinstance(task, PoolRandomTaskSpec):
-        total = sum(ref.weight for ref in task.pool)
-        for ref in task.pool:
-            props[ref.region_id] += ref.weight / total
+        if task.avoid_consecutive_same:
+            uniform_p = 1.0 / len(task.pool)
+            for ref in task.pool:
+                props[ref.region_id] = uniform_p
+        else:
+            for ref, prob in zip(
+                task.pool, _normalized_weights([r.weight for r in task.pool]), strict=True
+            ):
+                props[ref.region_id] += prob
     elif isinstance(task, AlternatingTaskSpec):
-        total_a = sum(ref.weight for ref in task.pool_a)
-        total_b = sum(ref.weight for ref in task.pool_b)
-        for ref in task.pool_a:
-            props[ref.region_id] += 0.5 * (ref.weight / total_a)
-        for ref in task.pool_b:
-            props[ref.region_id] += 0.5 * (ref.weight / total_b)
+        for ref, prob in zip(
+            task.pool_a, _normalized_weights([r.weight for r in task.pool_a]), strict=True
+        ):
+            props[ref.region_id] += 0.5 * prob
+        for ref, prob in zip(
+            task.pool_b, _normalized_weights([r.weight for r in task.pool_b]), strict=True
+        ):
+            props[ref.region_id] += 0.5 * prob
     return dict(props)
 
 
