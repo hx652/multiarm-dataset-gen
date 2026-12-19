@@ -11,15 +11,32 @@
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
+from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import multiarm_world as mw
+import yaml
 
 from .config import Recipe
 from .score import AuditReport
-from .trace import DiagnosticBundle, SampleTrace
+from .trace import (
+    DiagnosticBundle,
+    GoalOutcomeBucket,
+    GoalTrial,
+    ObstacleRecord,
+    PlacedObstacleRecord,
+    PoseRecord,
+    SampleOutcome,
+    SampleTrace,
+    WorldRejectionReason,
+    WorldTrial,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +74,268 @@ class ProvenanceMetadata:
     git_commit: str | None = None
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            delete=False,
+            suffix=".tmp",
+        ) as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+            tmp_path = Path(fh.name)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _to_plain_data(obj: Any) -> Any:
+    if isinstance(obj, Enum):
+        return obj.value
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return {f.name: _to_plain_data(getattr(obj, f.name)) for f in fields(obj)}
+    if isinstance(obj, Mapping):
+        return {str(k): _to_plain_data(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_plain_data(item) for item in obj]
+    return obj
+
+
+def _require_mapping(data: Any, context: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError(f"{context} must be a JSON object, got {type(data).__name__}")
+    return data
+
+
+def _require_key(mapping: Mapping[str, Any], key: str, context: str) -> Any:
+    if key not in mapping:
+        raise ValueError(f"Missing required field {key!r} in {context}")
+    return mapping[key]
+
+
+def _parse_vec3(value: Any, context: str) -> tuple[float, float, float]:
+    if not isinstance(value, list) or len(value) != 3:
+        raise ValueError(f"{context} must be a 3-element list")
+    return (float(value[0]), float(value[1]), float(value[2]))
+
+
+def _parse_quat4(value: Any, context: str) -> tuple[float, float, float, float]:
+    if not isinstance(value, list) or len(value) != 4:
+        raise ValueError(f"{context} must be a 4-element list")
+    return (float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+
+
+def _parse_rgba(value: Any, context: str) -> tuple[float, float, float, float] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list) or len(value) != 4:
+        raise ValueError(f"{context} must be null or a 4-element list")
+    return (float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+
+
+def _parse_pose_record(data: Any, context: str) -> PoseRecord:
+    m = _require_mapping(data, context)
+    return PoseRecord(
+        xyz_m=_parse_vec3(_require_key(m, "xyz_m", context), f"{context}.xyz_m"),
+        quat_xyzw=_parse_quat4(_require_key(m, "quat_xyzw", context), f"{context}.quat_xyzw"),
+    )
+
+
+def _parse_goal_trial(data: Any, context: str) -> GoalTrial:
+    m = _require_mapping(data, context)
+    bucket_raw = _require_key(m, "bucket", context)
+    try:
+        bucket = GoalOutcomeBucket(bucket_raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid GoalOutcomeBucket {bucket_raw!r} in {context}") from exc
+    return GoalTrial(
+        attempt_idx=int(_require_key(m, "attempt_idx", context)),
+        arm_id=str(_require_key(m, "arm_id", context)),
+        goal_idx=int(_require_key(m, "goal_idx", context)),
+        retry_idx=int(_require_key(m, "retry_idx", context)),
+        region_id=str(_require_key(m, "region_id", context)),
+        local_xyz_m=_parse_vec3(_require_key(m, "local_xyz_m", context), f"{context}.local_xyz_m"),
+        world_xyz_m=_parse_vec3(_require_key(m, "world_xyz_m", context), f"{context}.world_xyz_m"),
+        world_quat_xyzw=_parse_quat4(
+            _require_key(m, "world_quat_xyzw", context), f"{context}.world_quat_xyzw"
+        ),
+        bucket=bucket,
+        colliding_object_id=(
+            None if m.get("colliding_object_id") is None else str(m["colliding_object_id"])
+        ),
+        colliding_neighbor_arm_id=(
+            None
+            if m.get("colliding_neighbor_arm_id") is None
+            else str(m["colliding_neighbor_arm_id"])
+        ),
+        ik_solution_count=int(m.get("ik_solution_count", 0)),
+        feasible_ik_count=int(m.get("feasible_ik_count", 0)),
+    )
+
+
+def _parse_obstacle_record(data: Any, context: str) -> ObstacleRecord:
+    m = _require_mapping(data, context)
+    shape = _require_key(m, "shape", context)
+    if shape not in ("box", "cylinder"):
+        raise ValueError(f"Invalid obstacle shape {shape!r} in {context}")
+    dims_raw = _require_key(m, "dimensions_m", context)
+    if not isinstance(dims_raw, list):
+        raise ValueError(f"{context}.dimensions_m must be a list")
+    return ObstacleRecord(
+        obstacle_id=str(_require_key(m, "obstacle_id", context)),
+        template_name=str(_require_key(m, "template_name", context)),
+        shape=shape,
+        dimensions_m=tuple(float(v) for v in dims_raw),
+        rgba=_parse_rgba(m.get("rgba"), f"{context}.rgba"),
+    )
+
+
+def _parse_placed_obstacle_record(data: Any, context: str) -> PlacedObstacleRecord:
+    m = _require_mapping(data, context)
+    shape = _require_key(m, "shape", context)
+    if shape not in ("box", "cylinder"):
+        raise ValueError(f"Invalid obstacle shape {shape!r} in {context}")
+    dims_raw = _require_key(m, "dimensions_m", context)
+    if not isinstance(dims_raw, list):
+        raise ValueError(f"{context}.dimensions_m must be a list")
+    return PlacedObstacleRecord(
+        obstacle_id=str(_require_key(m, "obstacle_id", context)),
+        shape=shape,
+        dimensions_m=tuple(float(v) for v in dims_raw),
+        pose=_parse_pose_record(_require_key(m, "pose", context), f"{context}.pose"),
+        rgba=_parse_rgba(m.get("rgba"), f"{context}.rgba"),
+    )
+
+
+def _parse_world_trial(data: Any, context: str) -> WorldTrial:
+    m = _require_mapping(data, context)
+    reason_raw = m.get("rejection_reason")
+    rejection_reason: WorldRejectionReason | None = None
+    if reason_raw is not None:
+        try:
+            rejection_reason = WorldRejectionReason(reason_raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid WorldRejectionReason {reason_raw!r} in {context}"
+            ) from exc
+
+    overrides_raw = m.get("pose_overrides_objects")
+    overrides: dict[str, PoseRecord] | None = None
+    if overrides_raw is not None:
+        ov_map = _require_mapping(overrides_raw, f"{context}.pose_overrides_objects")
+        overrides = {
+            str(k): _parse_pose_record(v, f"{context}.pose_overrides_objects[{k!r}]")
+            for k, v in ov_map.items()
+        }
+
+    extra_raw = m.get("extra_obstacles")
+    extra_obs: tuple[PlacedObstacleRecord, ...] | None = None
+    if extra_raw is not None:
+        if not isinstance(extra_raw, list):
+            raise ValueError(f"{context}.extra_obstacles must be a list or null")
+        extra_obs = tuple(
+            _parse_placed_obstacle_record(item, f"{context}.extra_obstacles[{i}]")
+            for i, item in enumerate(extra_raw)
+        )
+
+    init_q_raw = m.get("initial_q")
+    init_q: dict[str, tuple[float, ...]] | None = None
+    if init_q_raw is not None:
+        iq_map = _require_mapping(init_q_raw, f"{context}.initial_q")
+        init_q = {}
+        for arm_id, q_list in iq_map.items():
+            if not isinstance(q_list, list):
+                raise ValueError(f"{context}.initial_q[{arm_id!r}] must be a list")
+            init_q[str(arm_id)] = tuple(float(v) for v in q_list)
+
+    goal_trials_raw = m.get("goal_trials", [])
+    if not isinstance(goal_trials_raw, list):
+        raise ValueError(f"{context}.goal_trials must be a list")
+
+    return WorldTrial(
+        attempt_idx=int(_require_key(m, "attempt_idx", context)),
+        succeeded=bool(_require_key(m, "succeeded", context)),
+        rejection_reason=rejection_reason,
+        obstacle_placement_retries=(
+            None
+            if m.get("obstacle_placement_retries") is None
+            else int(m["obstacle_placement_retries"])
+        ),
+        initial_q_retries=(
+            None if m.get("initial_q_retries") is None else int(m["initial_q_retries"])
+        ),
+        failed_arm_id=None if m.get("failed_arm_id") is None else str(m["failed_arm_id"]),
+        failed_goal_idx=None if m.get("failed_goal_idx") is None else int(m["failed_goal_idx"]),
+        pose_overrides_objects=overrides,
+        extra_obstacles=extra_obs,
+        initial_q=init_q,
+        goal_trials=tuple(
+            _parse_goal_trial(item, f"{context}.goal_trials[{i}]")
+            for i, item in enumerate(goal_trials_raw)
+        ),
+    )
+
+
+def _parse_sample_trace(data: Any, context: str) -> SampleTrace:
+    m = _require_mapping(data, context)
+    outcome_raw = _require_key(m, "outcome", context)
+    try:
+        outcome = SampleOutcome(outcome_raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid SampleOutcome {outcome_raw!r} in {context}") from exc
+
+    seqs_raw = _require_mapping(
+        _require_key(m, "arm_region_sequences", context), f"{context}.arm_region_sequences"
+    )
+    arm_region_sequences: dict[str, tuple[str, ...]] = {}
+    for arm_id, seq_list in seqs_raw.items():
+        if not isinstance(seq_list, list):
+            raise ValueError(f"{context}.arm_region_sequences[{arm_id!r}] must be a list")
+        arm_region_sequences[str(arm_id)] = tuple(str(r) for r in seq_list)
+
+    wt_raw = _require_key(m, "world_trials", context)
+    if not isinstance(wt_raw, list):
+        raise ValueError(f"{context}.world_trials must be a list")
+
+    obs_raw = m.get("obstacles", [])
+    if not isinstance(obs_raw, list):
+        raise ValueError(f"{context}.obstacles must be a list")
+
+    phases_raw = _require_mapping(
+        m.get("alternating_start_phases", {}), f"{context}.alternating_start_phases"
+    )
+
+    return SampleTrace(
+        sample_id=str(_require_key(m, "sample_id", context)),
+        scene_id=str(_require_key(m, "scene_id", context)),
+        tier=str(_require_key(m, "tier", context)),
+        split=str(_require_key(m, "split", context)),
+        sample_idx=int(_require_key(m, "sample_idx", context)),
+        obstacle_count=int(_require_key(m, "obstacle_count", context)),
+        arm_region_sequences=arm_region_sequences,
+        outcome=outcome,
+        accepted_attempt=(
+            None if m.get("accepted_attempt") is None else int(m["accepted_attempt"])
+        ),
+        world_trials=tuple(
+            _parse_world_trial(item, f"{context}.world_trials[{i}]")
+            for i, item in enumerate(wt_raw)
+        ),
+        obstacles=tuple(
+            _parse_obstacle_record(item, f"{context}.obstacles[{i}]")
+            for i, item in enumerate(obs_raw)
+        ),
+        alternating_start_phases={str(k): int(v) for k, v in phases_raw.items()},
+    )
+
+
 def write_problem_atomic(problem: mw.Problem, path: Path) -> None:
     """Atomically write a ``mw.Problem`` YAML file after round-trip verification.
 
@@ -73,7 +352,19 @@ def write_problem_atomic(problem: mw.Problem, path: Path) -> None:
       - 写盘失败或回环自检抛出 ``mw.FormatError`` 时清理临时文件并向上抛出异常，
         不修改或遗留半成品 ``path``。
     """
-    raise NotImplementedError
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".yaml.tmp", delete=False) as fh:
+            tmp_path = Path(fh.name)
+        mw.save_problem(problem, tmp_path)
+        mw.load_problem(tmp_path)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def write_dataset(
@@ -98,12 +389,57 @@ def write_dataset(
 
     输入要求：
       - ``suite_source`` 与 ``recipe_sources`` 中的源文件路径均须存在可读。
+      - ``manifest.entries`` 中所有 ``sample_id`` 全局唯一。
 
     边界情况与失败方式：
       - 若 ``output_dir`` 已存在且非空，同时 ``overwrite=False``，抛出 ``FileExistsError``。
       - 若任一源配方文件不存在，抛出 ``FileNotFoundError``。
+      - 若存在重复 ``sample_id``，抛出 ``ValueError``。
     """
-    raise NotImplementedError
+    output_dir = Path(output_dir)
+    suite_source = Path(suite_source)
+
+    # Input validation before touching output_dir
+    if output_dir.exists() and any(output_dir.iterdir()) and not overwrite:
+        raise FileExistsError(
+            f"Output directory {output_dir} already exists and is non-empty "
+            "(pass overwrite=True to overwrite)"
+        )
+    if not suite_source.is_file():
+        raise FileNotFoundError(f"Suite source file not found: {suite_source}")
+    for scene_id, src_path in recipe_sources.items():
+        if not Path(src_path).is_file():
+            raise FileNotFoundError(
+                f"Recipe source file for scene {scene_id!r} not found: {src_path}"
+            )
+    seen_ids: set[str] = set()
+    for entry in manifest.entries:
+        if entry.sample_id in seen_ids:
+            raise ValueError(f"Duplicate sample_id in manifest: {entry.sample_id!r}")
+        seen_ids.add(entry.sample_id)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    prov_dir = output_dir / "provenance"
+    _atomic_write_text(prov_dir / "suite.yaml", suite_source.read_text(encoding="utf-8"))
+    for scene_id, src_path in sorted(recipe_sources.items()):
+        _atomic_write_text(
+            prov_dir / "recipes" / f"{scene_id}.yaml",
+            Path(src_path).read_text(encoding="utf-8"),
+        )
+    _atomic_write_text(
+        prov_dir / "metadata.yaml",
+        yaml.safe_dump(_to_plain_data(provenance), sort_keys=False, allow_unicode=True),
+    )
+
+    # Publish report.yaml and manifest.yaml last.
+    _atomic_write_text(
+        output_dir / "report.yaml",
+        yaml.safe_dump(_to_plain_data(report), sort_keys=False, allow_unicode=True),
+    )
+    _atomic_write_text(
+        output_dir / "manifest.yaml",
+        yaml.safe_dump(_to_plain_data(manifest), sort_keys=False, allow_unicode=True),
+    )
 
 
 def write_diagnostic_trace(
@@ -127,7 +463,13 @@ def write_diagnostic_trace(
       - ``traces`` 为空序列时写出合法空 ``traces`` 列表的 ``DiagnosticBundle`` JSON。
       - 写入失败时清理临时文件并抛出 ``OSError``。
     """
-    raise NotImplementedError
+    payload = {
+        "format_version": "1.0",
+        "scene_paths": {str(k): str(v) for k, v in (scene_paths or {}).items()},
+        "recipes": {str(k): r.model_dump(mode="json") for k, r in (recipes or {}).items()},
+        "traces": [_to_plain_data(t) for t in traces],
+    }
+    _atomic_write_text(Path(path), json.dumps(payload, indent=2, ensure_ascii=False))
 
 
 def load_diagnostic_trace(path: Path) -> DiagnosticBundle:
@@ -141,4 +483,37 @@ def load_diagnostic_trace(path: Path) -> DiagnosticBundle:
       - 文件不存在时抛出 ``FileNotFoundError``。
       - JSON 语法损坏或缺少必需字段/枚举值非法时抛出 ``ValueError``。
     """
-    raise NotImplementedError
+    resolved = Path(path)
+    raw = resolved.read_text(encoding="utf-8")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in diagnostic trace {resolved}: {exc}") from exc
+
+    root = _require_mapping(data, str(resolved))
+    format_version = str(_require_key(root, "format_version", "DiagnosticBundle"))
+    scene_paths_raw = _require_mapping(
+        _require_key(root, "scene_paths", "DiagnosticBundle"), "DiagnosticBundle.scene_paths"
+    )
+    recipes_raw = _require_mapping(
+        _require_key(root, "recipes", "DiagnosticBundle"), "DiagnosticBundle.recipes"
+    )
+    traces_raw = _require_key(root, "traces", "DiagnosticBundle")
+    if not isinstance(traces_raw, list):
+        raise ValueError("DiagnosticBundle.traces must be a list")
+
+    recipes: dict[str, dict[str, object]] = {}
+    for k, v in recipes_raw.items():
+        if not isinstance(v, dict):
+            raise ValueError(f"DiagnosticBundle.recipes[{k!r}] must be an object")
+        recipes[str(k)] = dict(v)
+
+    return DiagnosticBundle(
+        format_version=format_version,
+        scene_paths={str(k): str(v) for k, v in scene_paths_raw.items()},
+        recipes=recipes,
+        traces=tuple(
+            _parse_sample_trace(item, f"DiagnosticBundle.traces[{i}]")
+            for i, item in enumerate(traces_raw)
+        ),
+    )

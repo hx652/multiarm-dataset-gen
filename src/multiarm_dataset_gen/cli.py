@@ -3,7 +3,38 @@
 from __future__ import annotations
 
 import argparse
+import math
+import subprocess
+import sys
 from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+import multiarm_world as mw
+
+from . import __version__
+from .config import (
+    ProblemRulesSpec,
+    Recipe,
+    SamplingBudgets,
+    load_recipe,
+    load_suite,
+)
+from .generate import generate_one
+from .output import (
+    Manifest,
+    ManifestEntry,
+    ProvenanceMetadata,
+    write_dataset,
+    write_diagnostic_trace,
+    write_problem_atomic,
+)
+from .sampling import draw_plan
+from .score import ScoreAccumulator, make_report, merge, score
+from .trace import GoalOutcomeBucket, SampleOutcome, SampleTrace
+from .verify import VerifyStatus, verify_dataset, verify_problem
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -143,6 +174,356 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@dataclass(frozen=True, slots=True)
+class _RunWorkItem:
+    recipe_json: str
+    tier: str
+    num_goals: int
+    split: str
+    sample_idx: int
+    master_seed: int
+    rules_spec_json: str
+    budgets_json: str
+    output_dir: str
+    keep_trace: bool
+
+
+_WORKER_SCENE_CACHE: dict[str, mw.SceneModel] = {}
+
+
+def _build_problem_rules(spec: ProblemRulesSpec) -> mw.ProblemRules:
+    return mw.ProblemRules(
+        position_tolerance_m=spec.position_tolerance_m,
+        orientation_tolerance_rad=math.radians(spec.orientation_tolerance_deg),
+        must_stop=spec.must_stop,
+        return_home=spec.return_home,
+        home_joint_tolerance_rad=(
+            None
+            if spec.home_joint_tolerance_deg is None
+            else math.radians(spec.home_joint_tolerance_deg)
+        ),
+        home_joint_tolerance_m=spec.home_joint_tolerance_m,
+    )
+
+
+def _get_git_commit() -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        commit = res.stdout.strip()
+        return commit or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _execute_run_item(
+    item: _RunWorkItem,
+) -> tuple[ManifestEntry | None, ScoreAccumulator, SampleTrace | None]:
+    recipe = Recipe.model_validate_json(item.recipe_json)
+    rules_spec = ProblemRulesSpec.model_validate_json(item.rules_spec_json)
+    budgets = SamplingBudgets.model_validate_json(item.budgets_json)
+    rules = _build_problem_rules(rules_spec)
+
+    scene_model = _WORKER_SCENE_CACHE.get(recipe.scene_id)
+    if scene_model is None:
+        scene_model = mw.SceneModel.load_file(recipe.scene)
+        _WORKER_SCENE_CACHE[recipe.scene_id] = scene_model
+
+    plan = draw_plan(
+        recipe,
+        master_seed=item.master_seed,
+        tier=item.tier,
+        split=item.split,
+        sample_idx=item.sample_idx,
+        num_goals=item.num_goals,
+    )
+    problem, trace = generate_one(
+        scene_model,
+        recipe,
+        plan,
+        scene_path=Path(recipe.scene),
+        rules=rules,
+        budgets=budgets,
+        master_seed=item.master_seed,
+    )
+    acc = score(trace, recipe)
+
+    entry: ManifestEntry | None = None
+    if problem is not None:
+        rel_path = Path("problems") / recipe.scene_id / item.tier / item.split / (
+            f"{plan.sample_id}.yaml"
+        )
+        write_problem_atomic(problem, Path(item.output_dir) / rel_path)
+        entry = ManifestEntry(
+            sample_id=plan.sample_id,
+            scene_id=recipe.scene_id,
+            tier=item.tier,
+            split=item.split,
+            sample_idx=item.sample_idx,
+            obstacle_count=len(plan.obstacles),
+            problem=rel_path.as_posix(),
+        )
+    return entry, acc, (trace if item.keep_trace else None)
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    if not args.suite:
+        print("Error: `run` requires a <suite> YAML path.", file=sys.stderr)
+        return 2
+    if not args.output:
+        print("Error: `run` requires --output / -o <dir>.", file=sys.stderr)
+        return 2
+    if args.workers < 1:
+        print(f"Error: --workers must be >= 1, got {args.workers!r}.", file=sys.stderr)
+        return 2
+
+    suite_path = Path(args.suite).resolve()
+    output_dir = Path(args.output).resolve()
+    if output_dir.exists() and any(output_dir.iterdir()) and not args.overwrite:
+        print(
+            f"Error: output directory {output_dir} already exists and is non-empty "
+            "(pass --overwrite to overwrite).",
+            file=sys.stderr,
+        )
+        return 1
+
+    suite = load_suite(suite_path)
+    recipes_by_id: dict[str, Recipe] = {}
+    recipe_sources: dict[str, Path] = {}
+    for recipe_path_str in suite.recipes:
+        recipe_path = Path(recipe_path_str)
+        recipe = load_recipe(recipe_path)
+        if recipe.scene_id in recipes_by_id:
+            print(f"Error: duplicate scene_id {recipe.scene_id!r} in suite.", file=sys.stderr)
+            return 1
+        recipes_by_id[recipe.scene_id] = recipe
+        recipe_sources[recipe.scene_id] = recipe_path
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    keep_trace = args.save_trace is not None
+    rules_spec_json = suite.default_rules.model_dump_json()
+    budgets_json = suite.budgets.model_dump_json()
+
+    work_items: list[_RunWorkItem] = []
+    for scene_id in sorted(recipes_by_id.keys()):
+        recipe = recipes_by_id[scene_id]
+        recipe_json = recipe.model_dump_json()
+        for tier_name, num_goals in suite.tiers.items():
+            for split_name, count in suite.splits.items():
+                for sample_idx in range(count):
+                    work_items.append(
+                        _RunWorkItem(
+                            recipe_json=recipe_json,
+                            tier=tier_name,
+                            num_goals=num_goals,
+                            split=split_name,
+                            sample_idx=sample_idx,
+                            master_seed=suite.master_seed,
+                            rules_spec_json=rules_spec_json,
+                            budgets_json=budgets_json,
+                            output_dir=str(output_dir),
+                            keep_trace=keep_trace,
+                        )
+                    )
+
+    entries: list[ManifestEntry] = []
+    accumulators: list[ScoreAccumulator] = []
+    traces: list[SampleTrace] = []
+    exhausted_ids: list[str] = []
+
+    if args.workers == 1:
+        _WORKER_SCENE_CACHE.clear()
+        results_iter = (_execute_run_item(item) for item in work_items)
+        for entry, acc, trace in results_iter:
+            accumulators.append(acc)
+            if trace is not None:
+                traces.append(trace)
+                if trace.outcome == SampleOutcome.EXHAUSTED:
+                    exhausted_ids.append(trace.sample_id)
+            if entry is None and trace is None:
+                exhausted_ids.append("<unknown>")
+            elif entry is not None:
+                entries.append(entry)
+    else:
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            for entry, acc, trace in pool.map(_execute_run_item, work_items):
+                accumulators.append(acc)
+                if trace is not None:
+                    traces.append(trace)
+                    if trace.outcome == SampleOutcome.EXHAUSTED:
+                        exhausted_ids.append(trace.sample_id)
+                if entry is None and trace is None:
+                    exhausted_ids.append("<unknown>")
+                elif entry is not None:
+                    entries.append(entry)
+
+    merged_acc = merge(accumulators)
+    report = make_report(merged_acc, recipes=recipes_by_id)
+
+    if keep_trace:
+        write_diagnostic_trace(
+            traces,
+            Path(args.save_trace),
+            scene_paths={sid: r.scene for sid, r in recipes_by_id.items()},
+            recipes=recipes_by_id,
+        )
+
+    if report.exhausted_samples > 0:
+        print(
+            f"Error: {report.exhausted_samples}/{report.total_samples} sample(s) exhausted "
+            f"sampling budgets (examples: {exhausted_ids[:5]}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    entries.sort(key=lambda e: (e.scene_id, e.tier, e.split, e.sample_idx))
+    manifest = Manifest(
+        manifest_version="1.0",
+        suite_name=suite.suite_name,
+        robot_track=suite.robot_track,
+        master_seed=suite.master_seed,
+        generator_version=__version__,
+        entries=tuple(entries),
+    )
+    provenance = ProvenanceMetadata(
+        generator_version=__version__,
+        multiarm_world_schema_version=mw.SCHEMA_VERSION,
+        created_at_utc=datetime.now(UTC).isoformat(),
+        git_commit=_get_git_commit(),
+    )
+    # output_dir was already validated empty (or --overwrite set) before writing problems/.
+    write_dataset(
+        output_dir,
+        manifest=manifest,
+        report=report,
+        suite_source=suite_path,
+        recipe_sources=recipe_sources,
+        provenance=provenance,
+        overwrite=True,
+    )
+    print(
+        f"Generated {len(entries)} problems into {output_dir} "
+        f"(accepted={report.accepted_samples}, exhausted={report.exhausted_samples})."
+    )
+    return 0
+
+
+def _cmd_dry_run(args: argparse.Namespace) -> int:
+    if not args.recipe:
+        print("Error: `dry-run` requires a <recipe> YAML path.", file=sys.stderr)
+        return 2
+    if args.num_samples < 1:
+        print(f"Error: --num-samples must be >= 1, got {args.num_samples!r}.", file=sys.stderr)
+        return 2
+
+    recipe = load_recipe(args.recipe)
+    if args.suite:
+        suite = load_suite(args.suite)
+        rules_spec = suite.default_rules
+        budgets = suite.budgets
+        master_seed = args.seed if args.seed is not None else suite.master_seed
+        if args.tier is not None:
+            if args.tier not in suite.tiers:
+                print(
+                    f"Error: tier {args.tier!r} not found in suite {args.suite!r} "
+                    f"(available: {sorted(suite.tiers.keys())}).",
+                    file=sys.stderr,
+                )
+                return 2
+            tier_name = args.tier
+            num_goals = suite.tiers[tier_name]
+        else:
+            tier_name, num_goals = next(iter(suite.tiers.items()))
+    else:
+        rules_spec = ProblemRulesSpec()
+        budgets = SamplingBudgets()
+        master_seed = args.seed if args.seed is not None else 0
+        tier_name = args.tier if args.tier is not None else "dry_run"
+        num_goals = 4
+
+    rules = _build_problem_rules(rules_spec)
+    scene_model = mw.SceneModel.load_file(recipe.scene)
+
+    accumulators: list[ScoreAccumulator] = []
+    traces: list[SampleTrace] = []
+    for sample_idx in range(args.num_samples):
+        plan = draw_plan(
+            recipe,
+            master_seed=master_seed,
+            tier=tier_name,
+            split=args.split,
+            sample_idx=sample_idx,
+            num_goals=num_goals,
+        )
+        _problem, trace = generate_one(
+            scene_model,
+            recipe,
+            plan,
+            scene_path=Path(recipe.scene),
+            rules=rules,
+            budgets=budgets,
+            master_seed=master_seed,
+        )
+        accumulators.append(score(trace, recipe))
+        traces.append(trace)
+
+    report = make_report(merge(accumulators), recipes={recipe.scene_id: recipe})
+    print(
+        f"dry-run {recipe.scene_id} (tier={tier_name}, split={args.split}, "
+        f"seed={master_seed}, n={report.total_samples}): "
+        f"accepted={report.accepted_samples}, exhausted={report.exhausted_samples}"
+    )
+    for row in report.arm_region_stats:
+        counts = " ".join(f"{b.value}={row.bucket_counts[b]}" for b in GoalOutcomeBucket)
+        print(f"  {row.arm_id}/{row.region_id} (total={row.total_proposals}): {counts}")
+
+    if args.trace_out:
+        write_diagnostic_trace(
+            traces,
+            Path(args.trace_out),
+            scene_paths={recipe.scene_id: recipe.scene},
+            recipes={recipe.scene_id: recipe},
+        )
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    if not args.target:
+        print("Error: `verify` requires a <target> path.", file=sys.stderr)
+        return 2
+    target = Path(args.target)
+    if target.is_dir():
+        res = verify_dataset(
+            target,
+            fixed_penetration_tolerance_m=args.penetration_tol,
+            dls_ik_seeds=args.dls_seeds,
+            workers=args.workers,
+        )
+        print(
+            f"verify {target}: passed={res.passed_problems}, "
+            f"failed={res.failed_problems}, inconclusive={res.inconclusive_problems}, "
+            f"total={res.total_problems}"
+        )
+        return 0 if res.valid else 1
+
+    single = verify_problem(
+        target,
+        fixed_penetration_tolerance_m=args.penetration_tol,
+        dls_ik_seeds=args.dls_seeds,
+    )
+    print(f"verify {target}: status={single.status.value}")
+    for err in single.errors:
+        print(f"  error: {err}", file=sys.stderr)
+    for warn in single.warnings:
+        print(f"  warning: {warn}", file=sys.stderr)
+    return 0 if single.status == VerifyStatus.PASSED else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI main entry point.
 
@@ -159,4 +540,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 0
+    if args.command == "run":
+        return _cmd_run(args)
+    if args.command == "dry-run":
+        return _cmd_dry_run(args)
+    if args.command == "verify":
+        return _cmd_verify(args)
     raise NotImplementedError(f"Command '{args.command}' is not yet implemented.")
