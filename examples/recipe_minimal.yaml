@@ -2,3 +2,70 @@
 recipe_version: "1.0"
 scene_id: tabletop_divider_mesh
 scene: scenes/tabletop_divider_mesh/scene.yaml
+
+object_perturbations:
+  divider:
+    parent: null
+    dx_m: [-0.02, 0.02]
+    dy_m: [-0.02, 0.02]
+    dz_m: [0.0, 0.0]
+    yaw_deg: [-5.0, 5.0]
+
+initial_q:
+  by_robot:
+    ur7e:
+      nominal_rad: [0.0, -1.5708, 1.5708, -1.5708, -1.5708, 0.0]
+      jitter_rad: 0.05
+  clearance:
+    default_margin_m: 0.01
+
+extra_obstacles:
+  count_range: [0, 1]
+  placement:
+    parent: table
+    x_range_m: [-0.25, 0.25]
+    y_range_m: [-0.20, 0.20]
+    surface_z_m: 0.02
+    anchor: bottom
+    yaw_deg_range: [-180.0, 180.0]
+  templates:
+    - name: small_box
+      shape: box
+      weight: 1.0
+      size_x_range_m: [0.06, 0.10]
+      size_y_range_m: [0.06, 0.10]
+      size_z_range_m: [0.08, 0.14]
+
+regions:
+  shared_center:
+    parent: table
+    box_min_m: [-0.15, -0.15, 0.12]
+    box_max_m: [0.15, 0.15, 0.26]
+    nominal_rpy_deg: [180.0, 0.0, 0.0]
+    yaw_deg_range: [-180.0, 180.0]
+    tilt_max_deg: 15.0
+  left_private:
+    parent: table
+    box_min_m: [-0.40, -0.18, 0.12]
+    box_max_m: [-0.20, 0.18, 0.26]
+    nominal_rpy_deg: [180.0, 0.0, 0.0]
+    yaw_deg_range: [-180.0, 180.0]
+    tilt_max_deg: 15.0
+
+arm_tasks:
+  arm_0:
+    mode: alternating
+    pool_a:
+      - region_id: shared_center
+        weight: 1.0
+    pool_b:
+      - region_id: left_private
+        weight: 1.0
+  arm_1:
+    mode: pool_random
+    pool:
+      - region_id: shared_center
+        weight: 1.0
+      - region_id: left_private
+        weight: 1.0
+    avoid_consecutive_same: true

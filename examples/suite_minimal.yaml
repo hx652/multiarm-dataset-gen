@@ -3,3 +3,30 @@ suite_version: "1.0"
 suite_name: example_v1
 robot_track: ur7e
 master_seed: 20261219
+
+default_rules:
+  position_tolerance_m: 0.005
+  orientation_tolerance_deg: 5.0
+  must_stop: false
+  return_home: true
+  home_joint_tolerance_deg: 2.0
+
+tiers:
+  short: 4
+  long: 10
+
+splits:
+  dev: 20
+  test: 30
+
+budgets:
+  max_world_attempts: 20
+  max_initial_q_retries: 100
+  max_obstacle_placement_retries: 50
+  max_goal_retries: 100
+  dls_ik_seeds: 16
+  dls_ik_max_iterations: 200
+  fixed_penetration_tolerance_m: 0.0001
+
+recipes:
+  - recipe_minimal.yaml
