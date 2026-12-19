@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import multiarm_world as mw
+import yaml
 
 from . import __version__
 from .config import (
@@ -136,8 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_view.add_argument(
         "--mode",
         choices=("recipe", "diagnostic", "sample"),
-        default="sample",
-        help="Inspection view mode (default: sample).",
+        default=None,
+        help="Inspection view mode (auto-detected from target if omitted).",
     )
     p_view.add_argument(
         "--layer",
@@ -689,13 +690,33 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0 if single.status == VerifyStatus.PASSED else 1
 
 
+def _infer_view_mode(target: Path) -> ViewMode:
+    """Infer ``ViewMode`` from target path when ``--mode`` is omitted."""
+    if not target.exists():
+        raise FileNotFoundError(f"View target does not exist: {target}")
+    if target.is_dir():
+        return ViewMode.SAMPLE
+    if target.suffix.lower() == ".json":
+        return ViewMode.DIAGNOSTIC
+    if target.suffix.lower() in (".yaml", ".yml"):
+        try:
+            doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid YAML in {target}: {exc}") from exc
+        if isinstance(doc, dict) and "recipe_version" in doc:
+            return ViewMode.RECIPE
+    return ViewMode.SAMPLE
+
+
 def _cmd_view(args: argparse.Namespace) -> int:
     if not args.target:
         print("Error: `view` requires a <target> path.", file=sys.stderr)
         return 2
+    target = Path(args.target)
+    mode = ViewMode(args.mode) if args.mode is not None else _infer_view_mode(target)
     config = ViewConfig(
-        mode=ViewMode(args.mode),
-        target=Path(args.target),
+        mode=mode,
+        target=target,
         host=args.host,
         port=args.port,
         diagnostic_layer=DiagnosticLayer(args.layer),
