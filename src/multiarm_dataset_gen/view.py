@@ -7,7 +7,8 @@
     - ``DIAGNOSTIC``：加载诊断 ``trace`` 文件渲染成功/失败点云，支持
       ``REGION_AGGREGATED``（按 region 局部坐标聚合看分布）与
       ``SAMPLE_ATTEMPT``（按 sample/attempt 还原现场看原因）两层；
-    - ``SAMPLE``：渲染单份成品 ``Problem`` YAML 的最终世界、联合初态与各臂目标位姿。
+    - ``SAMPLE``：支持单份 ``problem.yaml`` 或包含 ``manifest.yaml`` 的数据集目录，
+      提供样本切换、``visual`` / ``collision`` 几何切换与现场 IK 姿态展示。
 """
 
 from __future__ import annotations
@@ -55,7 +56,7 @@ def serve_view(config: ViewConfig) -> None:
 
     输入要求：
       - ``config.target`` 存在且与 ``config.mode`` 匹配（``recipe.yaml`` / 诊断
-        ``trace`` JSON / 成品 ``problem.yaml``）。
+        ``DiagnosticBundle`` JSON / 成品 ``problem.yaml`` 或含 ``manifest.yaml`` 的数据集目录）。
       - ``1 <= config.port <= 65535``。
 
     边界情况与失败方式：

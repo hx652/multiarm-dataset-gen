@@ -2,9 +2,11 @@
 
 职责：
   统一管理所有落盘行为，确保：
-    1. 所有文件采用同目录 ``.tmp`` + ``os.replace`` 原子写，不留半截脏文件；
-    2. 正式 ``Problem`` 落盘后经 ``multiarm_world.load_problem`` 回环自检；
-    3. ``write_dataset`` 默认拒绝覆盖已有非空输出目录，仅在显式 ``overwrite=True`` 时覆写。
+    1. 发卷开始前统一检查 ``output_dir`` 与 ``overwrite``，拒绝误覆写已有非空目录；
+    2. 单题正式 ``Problem`` 先写入临时文件并通过 ``multiarm_world.load_problem`` 回环校验，
+       校验通过后才原子替换到正式路径（失败时清理临时文件）；
+    3. 全部题目成功后，再写出 ``provenance/`` 快照并最后发布 ``manifest.yaml`` 与
+       ``report.yaml``，不留半成品数据集。
 """
 
 from __future__ import annotations
@@ -15,8 +17,9 @@ from pathlib import Path
 
 import multiarm_world as mw
 
+from .config import Recipe
 from .score import AuditReport
-from .trace import SampleTrace
+from .trace import DiagnosticBundle, SampleTrace
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,11 +58,12 @@ class ProvenanceMetadata:
 
 
 def write_problem_atomic(problem: mw.Problem, path: Path) -> None:
-    """Atomically write a ``mw.Problem`` YAML file and verify via round-trip reload.
+    """Atomically write a ``mw.Problem`` YAML file after round-trip verification.
 
     职责：
-      先通过 ``mw.save_problem`` 写入同目录临时文件，经 ``os.replace`` 原子替换到
-      ``path``，再调用 ``mw.load_problem(path)`` 完成官方加载器回环自检。
+      先通过 ``mw.save_problem`` 写入同目录临时文件，对该临时文件调用
+      ``mw.load_problem`` 完成官方加载器回环自检，自检通过后再经原子替换
+      发布到 ``path``。
 
     输入要求：
       - ``path`` 为目标文件路径（父目录不存在时自动创建）。
@@ -67,7 +71,7 @@ def write_problem_atomic(problem: mw.Problem, path: Path) -> None:
 
     边界情况与失败方式：
       - 写盘失败或回环自检抛出 ``mw.FormatError`` 时清理临时文件并向上抛出异常，
-        不遗留半成品文件。
+        不修改或遗留半成品 ``path``。
     """
     raise NotImplementedError
 
@@ -82,12 +86,15 @@ def write_dataset(
     provenance: ProvenanceMetadata,
     overwrite: bool = False,
 ) -> None:
-    """Atomically write `manifest.yaml`, `report.yaml`, and provenance snapshots to `output_dir`.
+    """Atomically publish provenance snapshots, `manifest.yaml`, and `report.yaml` to `output_dir`.
 
-    职责：
-      将发卷清单、体检报告、版本元数据与运行时配方快照（``provenance/suite.yaml``、
-      ``provenance/recipes/<scene_id>.yaml``、``provenance/metadata.yaml``）原子写入
-      ``output_dir``。
+    职责与发布顺序：
+      1. 调用方在发卷开始前应先校验 ``output_dir`` 与 ``overwrite``；本函数写入前
+         再次检查（若 ``output_dir`` 非空且 ``overwrite=False`` 立即抛出
+         ``FileExistsError``）。
+      2. 在所有 ``Problem`` 已落盘并通过回环自检后调用本函数：先原子写出
+         ``provenance/suite.yaml``、``provenance/recipes/<scene_id>.yaml``、
+         ``provenance/metadata.yaml``，最后原子发布 ``report.yaml`` 与 ``manifest.yaml``。
 
     输入要求：
       - ``suite_source`` 与 ``recipe_sources`` 中的源文件路径均须存在可读。
@@ -99,28 +106,36 @@ def write_dataset(
     raise NotImplementedError
 
 
-def write_diagnostic_trace(traces: Sequence[SampleTrace], path: Path) -> None:
-    """Atomically serialize a sequence of ``SampleTrace`` objects to a diagnostic JSON file.
+def write_diagnostic_trace(
+    traces: Sequence[SampleTrace],
+    path: Path,
+    *,
+    scene_paths: Mapping[str, Path | str] | None = None,
+    recipes: Mapping[str, Recipe] | None = None,
+) -> None:
+    """Atomically serialize a ``DiagnosticBundle`` JSON file for offline debugging and ``view``.
 
     职责：
-      供 ``dry-run --trace-out`` 与 ``run --save-trace`` 写出诊断轨迹，供 ``view --mode diagnostic``
-      与离线排障读取。
+      供 ``dry-run --trace-out`` 与 ``run --save-trace`` 写出包含文件级 ``scene_paths``
+      与 ``recipes`` 快照的诊断 JSON，使 ``view --mode diagnostic --layer sample_attempt``
+      可完整还原任意 ``(sample_id, attempt_idx)`` 现场。
 
     输入要求：
       - ``path`` 为目标文件路径（父目录不存在时自动创建）。
 
     边界情况与失败方式：
-      - ``traces`` 为空序列时写出合法空列表 JSON。
+      - ``traces`` 为空序列时写出合法空 ``traces`` 列表的 ``DiagnosticBundle`` JSON。
       - 写入失败时清理临时文件并抛出 ``OSError``。
     """
     raise NotImplementedError
 
 
-def load_diagnostic_trace(path: Path) -> list[SampleTrace]:
+def load_diagnostic_trace(path: Path) -> DiagnosticBundle:
     """Load a diagnostic JSON file previously written by ``write_diagnostic_trace``.
 
     职责：
-      反序列化诊断轨迹文件并还原为强类型 ``list[SampleTrace]``（含枚举与元组字段）。
+      反序列化诊断轨迹文件并还原为强类型 ``DiagnosticBundle``（含 ``scene_paths``、
+      ``recipes`` 与强类型 ``traces``）。
 
     边界情况与失败方式：
       - 文件不存在时抛出 ``FileNotFoundError``。

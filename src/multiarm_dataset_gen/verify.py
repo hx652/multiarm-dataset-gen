@@ -9,9 +9,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 import multiarm_world as mw
+
+
+class VerifyStatus(StrEnum):
+    """Three-state consumer-side verification outcome.
+
+    - ``PASSED``：所有确定性检查与每站静态 IK 可达均通过。
+    - ``FAILED``：存在明确违规（文件/格式错误、穿透、初态碰撞、解析 IK 无可行解等）。
+    - ``INCONCLUSIVE``：确定性检查均通过，但数值 IK 在有限 ``dls_ik_seeds`` 预算内
+      未找到可行解，不误判题目非法。
+    """
+
+    PASSED = "passed"
+    FAILED = "failed"
+    INCONCLUSIVE = "inconclusive"
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,8 +35,14 @@ class ProblemVerificationResult:
 
     sample_id: str
     problem_path: Path
-    valid: bool
+    status: VerifyStatus
     errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def valid(self) -> bool:
+        """Return ``True`` iff verification strictly passed (``status == PASSED``)."""
+        return self.status == VerifyStatus.PASSED
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,12 +53,13 @@ class DatasetVerificationResult:
     total_problems: int
     passed_problems: int
     failed_problems: int
+    inconclusive_problems: int
     results: tuple[ProblemVerificationResult, ...]
 
     @property
     def valid(self) -> bool:
-        """Return ``True`` iff every indexed problem passed verification."""
-        return self.failed_problems == 0
+        """Return ``True`` iff every indexed problem strictly passed verification."""
+        return self.failed_problems == 0 and self.inconclusive_problems == 0
 
 
 def verify_problem(
@@ -59,18 +81,21 @@ def verify_problem(
       3. **联合初态合法性**：校验全臂 ``initial_q`` 满足 ``world.within_position_limits``，
          并在 ``clearance_policy is None`` 时调用 ``query.check_world_collision(q_all)``，
          提供 ``clearance_policy`` 时调用 ``query.within_world_distance(q_all, compiled)``。
-      4. **每站中立静态 IK 可达**：对每条臂的每个 ``Goal``，使用 ``ik_analytic`` 或
-         固定随机种子 ``ik_seed`` 在全有效关节限位盒内采样 ``dls_ik_seeds`` 个种子的
-         ``ik_dls_batch``，经 ``query.check_single_arm_batch(arm, Q)``（不传 ``fixed_arms``）
-         确认至少存在 1 个静态无碰 IK 解。
+      4. **每站中立静态 IK 可达**：对每条臂的每个 ``Goal``：
+         - 支持解析 IK 的臂调用 ``ik_analytic``，经 ``check_single_arm_batch(arm, Q)``
+           （不传 ``fixed_arms``）若无任何静态无碰解则报 ``FAILED``。
+         - 非解析 IK 的臂用固定种子 ``ik_seed`` 在有效关节限位盒内采样 ``dls_ik_seeds``
+           个种子调用 ``ik_dls_batch``；在有限预算内未找到可行解时记录到 ``warnings`` 并
+           将结果标为 ``INCONCLUSIVE``（不误判为 ``FAILED``）。
 
     输入要求：
       - ``fixed_penetration_tolerance_m >= 0``、``dls_ik_seeds >= 1``、``ik_seed >= 0``。
 
     边界情况与失败方式：
       - 非法调用参数（如负容差、``dls_ik_seeds < 1``）抛出 ``ValueError``。
-      - 被检文件缺失、格式错误、穿透、初态碰撞或某站无静态无碰 IK 解时，**不抛出异常**，
-        而是返回 ``ProblemVerificationResult(valid=False, errors=(...))``，包含可读诊断信息。
+      - 被检文件缺失、格式错误、穿透、初态碰撞或解析 IK 无可行解时，**不抛出异常**，
+        而是返回 ``status=VerifyStatus.FAILED``；仅数值 IK 未收敛时返回
+        ``status=VerifyStatus.INCONCLUSIVE``。
     """
     raise NotImplementedError
 
@@ -87,7 +112,8 @@ def verify_dataset(
 
     职责：
       读取 ``dataset_dir / "manifest.yaml"``，按条目并行（``workers`` 进程/线程）
-      调用 ``verify_problem``，汇总为按 ``manifest.yaml`` 顺序排列的
+      调用 ``verify_problem``，汇总 ``passed_problems`` / ``failed_problems`` /
+      ``inconclusive_problems`` 并按 ``manifest.yaml`` 顺序返回
       ``DatasetVerificationResult``。不读取 ``Recipe`` 或 ``report.yaml``。
 
     输入要求：
@@ -97,7 +123,7 @@ def verify_dataset(
     边界情况与失败方式：
       - ``dataset_dir`` 或 ``manifest.yaml`` 缺失时抛出 ``FileNotFoundError``。
       - ``manifest.yaml`` 结构损坏或非法参数时抛出 ``ValueError``。
-      - 单个 ``Problem`` 校验失败记录在 ``results`` 中并使 ``result.valid is False``，
+      - 单个 ``Problem`` 校验失败或 ``INCONCLUSIVE`` 均记录在 ``results`` 中，
         不会中途中断对剩余样本的校验。
     """
     raise NotImplementedError

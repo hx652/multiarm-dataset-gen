@@ -14,11 +14,42 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Literal
 
 Vec3 = tuple[float, float, float]
 QuatXyzw = tuple[float, float, float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class PoseRecord:
+    """JSON-friendly immutable rigid pose snapshot (world frame)."""
+
+    xyz_m: Vec3
+    quat_xyzw: QuatXyzw
+
+
+@dataclass(frozen=True, slots=True)
+class ObstacleRecord:
+    """Sample-level locked extra obstacle specification recorded in diagnostic trace."""
+
+    obstacle_id: str
+    template_name: str
+    shape: Literal["box", "cylinder"]
+    dimensions_m: tuple[float, ...]
+    rgba: tuple[float, float, float, float] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PlacedObstacleRecord:
+    """Concrete obstacle placement (world-frame pose) realized within one ``WorldTrial``."""
+
+    obstacle_id: str
+    shape: Literal["box", "cylinder"]
+    dimensions_m: tuple[float, ...]
+    pose: PoseRecord
+    rgba: tuple[float, float, float, float] | None = None
 
 
 class GoalOutcomeBucket(StrEnum):
@@ -90,23 +121,31 @@ class WorldTrial:
     """Immutable record of one world attempt (``attempt_idx = 0, 1, ...``).
 
     职责：
-      记录单次世界尝试的成败原因、各阶段重试消耗与该次尝试中全部按时间顺序产生
-      的 ``goal_trials``。
+      记录单次世界尝试的成败原因、各阶段重试消耗、实际已产生的世界现场参数
+      （未执行到对应阶段时为 ``None``），以及该次尝试中全部按时间顺序产生的
+      ``goal_trials``。
 
     不变量：
       - ``succeeded is True`` 时 ``rejection_reason is None``；
         ``succeeded is False`` 时 ``rejection_reason is not None``。
       - ``failed_arm_id`` 与 ``failed_goal_idx`` 仅在
         ``rejection_reason == WorldRejectionReason.GOAL_BUDGET_EXHAUSTED`` 时非空。
+      - 未执行的阶段其重试计数为 ``None``，统计分位数时自动排除：
+        - ``obstacle_placement_retries`` 在 ``FIXED_PENETRATION`` 提前终止时为 ``None``。
+        - ``initial_q_retries`` 在 ``FIXED_PENETRATION`` 或 ``OBSTACLE_PLACEMENT_EXHAUSTED``
+          提前终止时为 ``None``。
     """
 
     attempt_idx: int
     succeeded: bool
     rejection_reason: WorldRejectionReason | None = None
-    obstacle_placement_retries: int = 0
-    initial_q_retries: int = 0
+    obstacle_placement_retries: int | None = None
+    initial_q_retries: int | None = None
     failed_arm_id: str | None = None
     failed_goal_idx: int | None = None
+    pose_overrides_objects: dict[str, PoseRecord] | None = None
+    extra_obstacles: tuple[PlacedObstacleRecord, ...] | None = None
+    initial_q: dict[str, tuple[float, ...]] | None = None
     goal_trials: tuple[GoalTrial, ...] = ()
 
 
@@ -116,7 +155,8 @@ class SampleTrace:
 
     职责：
       作为 ``generate_one`` 的唯一诊断副产物与 ``score`` 的唯一统计输入，完整记录
-      Sample 级锁死变量、全部 ``world_trials`` 与最终入卷标识 ``accepted_attempt``。
+      Sample 级锁死变量（障碍规格列表、各臂区域序列与 ``alternating`` 起始相位）、
+      全部 ``world_trials`` 与最终入卷标识 ``accepted_attempt``。
 
     不变量：
       - ``outcome == SampleOutcome.ACCEPTED`` 当且仅当 ``accepted_attempt is not None``，
@@ -135,3 +175,21 @@ class SampleTrace:
     outcome: SampleOutcome
     accepted_attempt: int | None
     world_trials: tuple[WorldTrial, ...]
+    obstacles: tuple[ObstacleRecord, ...] = ()
+    alternating_start_phases: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticBundle:
+    """Self-contained diagnostic trace file payload for ``view --mode diagnostic``.
+
+    职责：
+      在 ``traces`` 之外一并保存文件级 ``scene_paths`` 与 ``recipes`` 快照，
+      使 ``view --mode diagnostic --layer sample_attempt`` 能完整还原任意
+      ``(sample_id, attempt_idx)`` 现场而无需猜测外部路径。
+    """
+
+    format_version: str
+    scene_paths: dict[str, str]
+    recipes: dict[str, dict[str, object]]
+    traces: tuple[SampleTrace, ...]

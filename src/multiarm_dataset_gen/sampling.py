@@ -336,6 +336,7 @@ def sample_region_pose(region: RegionSpec, rng: np.random.Generator) -> mw.Pose:
         1. 绕工具 ``+Z`` 轴均匀偏航 ``yaw ~ U(yaw_deg_range)``；
         2. 球冠均匀倾角 ``tilt = arccos(U(cos(tilt_max), 1))`` 与均匀方位角
            ``azimuth ~ U(0, 2*pi)``，确保朝下与朝侧面夹爪行为一致且无极点扎堆。
+        复合公式：``q_final = normalize(q_nom * q_tilt * q_yaw)``。
       - 返回单位四元数规范化的 ``mw.Pose``。
 
     输入要求：

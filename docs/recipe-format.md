@@ -13,7 +13,7 @@
 - **场景配方 `recipe.yaml`**：1 场景 1 份，只描述工位布置、物体微扰、联合初态、额外障碍、目标采样区域与每臂区域调度模式；**禁止出现 `num_goals`、`split`、`seed`**。
 - **发卷清单 `suite.yaml`**：1 份总表，统一配置 `master_seed`、`robot_track`、`default_rules`、`tiers`、`splits`、`budgets` 与待运行 `recipes` 列表。
 
-所有配方字段均开启严格校验（未知字段直接报错），所有角度字段统一以 `_deg` 结尾并在落盘时转为弧度或单位四元数 `quat_xyzw`。
+所有配方字段均开启严格校验（未知字段直接报错）。关节角字段（`nominal_rad`、`jitter_rad`）统一使用弧度 `_rad`，姿态与容差角度字段统一以 `_deg` 结尾并在落盘时转为弧度或单位四元数 `quat_xyzw`。
 
 ### 1.1 `recipe.yaml` 字段说明
 
@@ -160,7 +160,7 @@ recipes:
 
 ## 2. 输出产物规范
 
-执行 `run` 后，在目标输出目录生成如下结构（写盘全部采用 `.tmp` + `os.replace` 原子写，且每道 `Problem` 经 `multiarm_world.load_problem` 回环自检）：
+执行 `run` 后，在目标输出目录生成如下结构：发卷开始前统一检查 `output_dir` 与 `--overwrite`；每道 `Problem` 先写入同目录临时文件并通过 `multiarm_world.load_problem` 回环自检后再原子替换到正式路径（失败时清理临时文件）；全部题目成功后写出 `provenance/` 快照并最后发布 `report.yaml` 与 `manifest.yaml`：
 
 ```text
 <output_dir>/
@@ -201,21 +201,21 @@ entries:
 
 由纯函数管线 `score(trace) -> merge -> make_report` 生成的 4 组高信噪比体检指标：
 
-1. **`world_acceptance`**：按 `(scene_id, tier, obstacle_count)` 分组统计样本总数、入卷数、耗尽丢弃数、世界尝试总数、世界接受率、整例丢弃率，以及 `obstacle_placement_retries` / `initial_q_retries` / `goal_retries` 的 P50 与 P95。
+1. **`world_acceptance`**：按 `(scene_id, tier, obstacle_count)` 分组统计样本总数、入卷数、耗尽丢弃数、世界尝试总数、世界接受率、整例丢弃率，以及 `obstacle_placement_retries` / `initial_q_retries` / `goal_retries` 的 P50 与 P95（采用 `linear` 线性插值；各阶段 `max_*_retries` 均表示含首次在内的最大总尝试次数，首次即成功记 `0`；未执行到的阶段记 `null` 且不参与分位数；`goal_retries` 按每站统计失败提议数）。
 2. **`arm_region_stats`**：按 `(scene_id, arm_id, region_id)` 统计：
-   - **主拒绝表（5 桶守恒）**：`ik_no_solution`、`self_collision`、`static_env_collision`（附 top 碰撞物体 ID 计数）、`neighbor_base_collision`、`passed`。五桶计数之和**严格等于**该 `(arm_id, region_id)` 发生的总 `GoalTrial` 提议次数。
-   - **入卷空间展布**：仅对最终入卷（`attempt_idx == accepted_attempt`）的 `passed` 目标计算局部 X/Y/Z 展布比 `empirical_std / (L / sqrt(12))`（当某轴区间长度 `L == 0` 时记为 `null`）及 5 桶粗直方图。
-3. **`region_tvd`**：按 `(scene_id, tier, arm_id)` 统计最终入卷目标的实测区域占比、任务模式理论参照占比，以及总变差距离 `TVD = 0.5 * sum(|p_obs - p_ref|)`。
-4. **`same_region_step_m` / `cross_region_step_m`**：仅对最终入卷样本中同一臂相邻目标之间的世界系欧氏步距，按同区/跨区分别统计 `count`、`min`、`p10`、`p50`、`p90`。
+   - **主拒绝表（5 桶守恒）**：`ik_no_solution`、`self_collision`、`static_env_collision`（附 top-5 碰撞物体 ID 计数，按次数降序、ID 升序）、`neighbor_base_collision`、`passed`。五桶计数之和**严格等于**该 `(arm_id, region_id)` 发生的总 `GoalTrial` 提议次数。
+   - **入卷空间展布**：仅对最终入卷（`attempt_idx == accepted_attempt`）的 `passed` 目标计算局部 X/Y/Z 展布比 `empirical_std / (L / sqrt(12))`（`empirical_std` 固定 `ddof=0`）及 5 桶左闭右开 `[a, b)`（最后一桶右闭）粗直方图；当某轴区间长度 `L == 0` 时展布比与直方图均为 `null`。
+3. **`region_tvd`**：按 `(scene_id, tier, arm_id)` 统计最终入卷目标的实测区域占比、任务模式理论参照占比，以及总变差距离 `TVD = 0.5 * sum(|p_obs - p_ref|)`（当入卷目标数为 0 时 `tvd` 为 `null`）。
+4. **`same_region_step_m` / `cross_region_step_m`**：仅对最终入卷样本中同一臂相邻目标之间的世界系欧氏步距，按同区/跨区分别统计 `count`、`min`、`p10`、`p50`、`p90`（`linear` 线性插值）。
 
 ### 2.3 诊断 `trace` 产物
 
-诊断 `trace` 文件（JSON 格式）序列化 `list[SampleTrace]`，完整保留每个样本的：
+诊断 `trace` 文件（JSON 格式）序列化 `DiagnosticBundle`，包含文件级 `format_version`、`scene_paths`、`recipes` 快照与 `traces: list[SampleTrace]`，完整保留每个样本的：
 
 - 样本元信息（`sample_id`、`scene_id`、`tier`、`split`、`sample_idx`）
-- Sample 级锁死变量（`obstacle_count`、`arm_region_sequences`）
+- Sample 级锁死变量（`obstacle_count`、`obstacles`、`arm_region_sequences`、`alternating_start_phases`）
 - 最终结果（`outcome: accepted | exhausted`、`accepted_attempt: int | None`）
-- 每次世界尝试 `world_trials`（`attempt_idx`、`succeeded`、`rejection_reason`、重试计数与全部 `goal_trials`）
+- 每次世界尝试 `world_trials`（`attempt_idx`、`succeeded`、`rejection_reason`、各阶段重试计数（未执行为 `null`）、已产生的世界参数 `pose_overrides_objects` / `extra_obstacles` / `initial_q` 以及全部 `goal_trials`）
 
 `view --mode diagnostic` 直接消费该文件，支持两层观察：
 - **`region_aggregated`**：按 `(arm_id, region_id)` 在局部坐标聚合成功/失败点云，快速发现区域偏置或死角；
@@ -229,10 +229,10 @@ entries:
 
 | 命令 | 用途 | 主要参数 |
 | --- | --- | --- |
-| `run` | 按 `suite.yaml` 正式发卷，写出 `problems/`、`manifest.yaml`、`report.yaml` 与 `provenance/` | `<suite>`、`--output / -o <dir>`、`--overwrite`、`--workers / -j <N>`、`--save-trace <path>` |
-| `dry-run` | 对单份 `recipe.yaml` 做快速冒烟采样与 5 桶拒绝诊断，不写正式考题 | `<recipe>`、`-n / --num-samples <N>`（默认 10）、`--suite <suite>`、`--tier <tier>`、`--split <split>`、`--seed <int>`、`--trace-out <path>` |
-| `view` | 启动只读 Viser 3D 观察器（不修改任何磁盘文件） | `<target>`、`--mode recipe\|diagnostic\|sample`、`--layer region_aggregated\|sample_attempt`、`--host`、`--port` |
-| `verify` | 消费者侧独立验卷（只依赖 `multiarm-world`，不读取 `Recipe` 与 `report.yaml`） | `<target>`（数据集目录或单份 `problem.yaml`）、`--workers / -j <N>`、`--penetration-tol <m>`、`--dls-seeds <N>` |
+| `run` | 按 `suite.yaml` 正式发卷，写出 `problems/`、`manifest.yaml`、`report.yaml` 与 `provenance/` | `<suite>`、`--output / -o <dir>`（执行必填）、`--overwrite`、`--workers / -j <N>`、`--save-trace <path>` |
+| `dry-run` | 对单份 `recipe.yaml` 做快速冒烟采样与 5 桶拒绝诊断，不写正式考题；无 `--suite` 时默认 `num_goals=4`、`tier="dry_run"`、`split="dry_run"`、`master_seed=0`、默认 `rules`/`budgets`，有 `--suite` 时继承清单配置并允许命令行覆盖 | `<recipe>`、`-n / --num-samples <N>`（默认 10）、`--suite <suite>`、`--tier <tier>`、`--split <split>`、`--seed <int>`、`--trace-out <path>` |
+| `view` | 启动只读 Viser 3D 观察器（不修改任何磁盘文件）；`sample` 模式支持单份 `problem.yaml` 或数据集目录（含 `manifest.yaml`）并支持翻样本、visual/collision 切换与现场 IK 展示 | `<target>`、`--mode recipe\|diagnostic\|sample`、`--layer region_aggregated\|sample_attempt`、`--host`、`--port` |
+| `verify` | 消费者侧独立验卷（只依赖 `multiarm-world`，不读取 `Recipe` 与 `report.yaml`）；采用三态结果 `PASSED \| FAILED \| INCONCLUSIVE`（数值 IK 有限预算未收敛报 `INCONCLUSIVE`，不误判题目非法），全部 `PASSED` 才返回退出码 0 | `<target>`（数据集目录或单份 `problem.yaml`）、`--workers / -j <N>`、`--penetration-tol <m>`、`--dls-seeds <N>` |
 
 ---
 

@@ -10,9 +10,13 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the top-level CLI parser for `multiarm-dataset-gen`.
 
     职责：
-      注册无状态四子命令（``run`` / ``dry-run`` / ``view`` / ``verify``）及其主要参数。
-      各子命令的首个位置目标参数均使用 ``nargs="?"``（缺省 ``None``），确保解析器可被
-      无参冒烟检查调用，缺失目标参数由 ``main`` 在执行阶段校验并报错返回非零退出码。
+      注册无状态四子命令（``run`` / ``dry-run`` / ``view`` / ``verify``）及其主要参数：
+        - ``run``：``--output / -o`` 在执行阶段必填；
+        - ``dry-run``：无 ``--suite`` 时使用默认上下文（``num_goals=4``、``tier="dry_run"``、
+          ``split="dry_run"``、``master_seed=0``、默认 ``ProblemRulesSpec`` /
+          ``SamplingBudgets``）；提供 ``--suite`` 时继承清单配置，显式参数可覆盖；
+        - ``verify``：全 ``PASSED`` 返回 0，存在 ``FAILED`` 或 ``INCONCLUSIVE`` 返回非零退出码
+          并分项打印汇总计数。
     """
     parser = argparse.ArgumentParser(
         prog="multiarm-dataset-gen",
