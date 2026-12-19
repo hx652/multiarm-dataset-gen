@@ -488,8 +488,8 @@ def prepare_diagnostic_view(target: Path) -> DiagnosticViewData:
     边界情况与失败方式：
       - ``target`` 不存在，或 ``bundle.traces`` / ``bundle.scene_paths`` 引用的场景文件缺失时
         抛出 ``FileNotFoundError``。
-      - JSON 非法、缺少必需字段、缺少对应 ``Recipe``、缺失 ``region`` / ``parent`` 映射或
-        标称 ``initial_q`` 非法时抛出 ``ValueError``。
+      - JSON 非法、缺少必需字段、重复 ``sample_id`` 或 ``attempt_idx``、缺少对应 ``Recipe``、
+        缺失 ``region`` / ``parent`` 映射或标称 ``initial_q`` 非法时抛出 ``ValueError``。
     """
     resolved = Path(target).resolve()
     if not resolved.is_file():
@@ -535,7 +535,21 @@ def prepare_diagnostic_view(target: Path) -> DiagnosticViewData:
         nominal_worlds[scene_id] = world
         nominal_q_by_scene[scene_id] = q_all
 
-    samples_by_id = {trace.sample_id: trace for trace in bundle.traces}
+    # Validate unique sample_id across traces and unique attempt_idx within each trace.
+    samples_by_id: dict[str, SampleTrace] = {}
+    for trace in bundle.traces:
+        if trace.sample_id in samples_by_id:
+            raise ValueError(
+                f"Duplicate sample_id {trace.sample_id!r} in diagnostic trace"
+            )
+        seen_attempts: set[int] = set()
+        for wt in trace.world_trials:
+            if wt.attempt_idx in seen_attempts:
+                raise ValueError(
+                    f"Duplicate attempt_idx {wt.attempt_idx} for sample {trace.sample_id!r}"
+                )
+            seen_attempts.add(wt.attempt_idx)
+        samples_by_id[trace.sample_id] = trace
 
     grouped_trials: dict[tuple[str, str, str], list[GoalTrial]] = {}
     grouped_points: dict[tuple[str, str, str], list[np.ndarray]] = {}
@@ -610,6 +624,8 @@ def build_attempt_snapshot(
 
     边界情况与失败方式：
       - 未知 ``sample_id`` 或 ``attempt_idx`` 抛出 ``KeyError`` / ``ValueError``。
+      - 当 ``trial.initial_q`` 存在时，未知 ``arm_id``、DOF 长度不匹配或包含非有限值均抛出
+        ``ValueError``；仅在 ``trial.initial_q`` 为 ``None`` 时回退到标称关节角。
       - 缓存缺失且对应场景文件不存在时抛出 ``FileNotFoundError``。
     """
     trace = data.samples_by_id.get(sample_id)
@@ -651,10 +667,24 @@ def build_attempt_snapshot(
     ).copy()
     if trial.initial_q is not None:
         for arm_id, q_vals in trial.initial_q.items():
-            if arm_id in world.arm_ids:
-                arm = world.arm(arm_id)
-                if len(q_vals) == arm.dof:
-                    q_all[arm.q_slice] = np.asarray(q_vals, dtype=np.float64)
+            if arm_id not in world.arm_ids:
+                raise ValueError(
+                    f"Unknown arm_id {arm_id!r} in initial_q for sample {sample_id!r} "
+                    f"attempt {attempt_idx}"
+                )
+            arm = world.arm(arm_id)
+            q_arr = np.asarray(q_vals, dtype=np.float64)
+            if q_arr.ndim != 1 or q_arr.shape[0] != arm.dof:
+                raise ValueError(
+                    f"initial_q length mismatch for arm {arm_id!r} in sample {sample_id!r} "
+                    f"attempt {attempt_idx}: expected {arm.dof}, got {len(q_vals)}"
+                )
+            if not np.all(np.isfinite(q_arr)):
+                raise ValueError(
+                    f"Non-finite initial_q values for arm {arm_id!r} in sample {sample_id!r} "
+                    f"attempt {attempt_idx}"
+                )
+            q_all[arm.q_slice] = q_arr
 
     goal_trials = list(trial.goal_trials)
     points_world = [np.asarray(gt.world_xyz_m, dtype=np.float64) for gt in goal_trials]
