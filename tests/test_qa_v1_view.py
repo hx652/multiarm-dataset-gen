@@ -27,7 +27,7 @@ import threading
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -1055,23 +1055,171 @@ def test_p3_09_collision_mode_uses_add_mesh_simple_with_opacity(tmp_path: Path) 
     ), "Expected at least one collision add_mesh_simple call with 0 < opacity < 1."
 
 
-def test_p3_10_missing_mesh_warns_once_and_surfaces_in_ui(tmp_path: Path) -> None:
+def _write_mesh_free_scene_copy(path: Path) -> Path:
+    """Create a valid scene YAML with relative robot paths and no mesh shapes."""
+    import os
+
+    raw = yaml.safe_load(REAL_SCENE_PATH.read_text(encoding="utf-8"))
+    for arm in raw["arms"]:
+        abs_robot = (REAL_SCENE_PATH.parent / arm["robot"]).resolve()
+        arm["robot"] = os.path.relpath(abs_robot, start=path.parent)
+    raw["objects"] = [
+        obj
+        for obj in raw["objects"]
+        if not any(s.get("type") == "mesh" for s in obj.get("shapes", []))
+    ]
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_p3_10_missing_mesh_warns_once_and_does_not_leak_across_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import trimesh
+
+    real_load = trimesh.load
+
+    def _fail_chamfered_mesh(file_obj: Any, *args: Any, **kwargs: Any) -> Any:
+        if "chamfered_prism.stl" in str(file_obj):
+            raise FileNotFoundError(f"simulated missing mesh: {file_obj}")
+        return real_load(file_obj, *args, **kwargs)
+
+    monkeypatch.setattr(trimesh, "load", _fail_chamfered_mesh)
+
     cache = MeshAssetCache()
-    missing_path = tmp_path / "nonexistent_link.stl"
+
+    # (a) Render a scene that actually references chamfered_prism.stl (divider_b & divider_d).
+    recipe_with_mesh_path = _write_recipe(tmp_path / "recipe_mesh.yaml", with_obstacles=False)
+    recipe_with_mesh = prepare_recipe_view(recipe_with_mesh_path)
+    client_missing = _FakeClientHandle(client_id=1)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert cache.load_raw_mesh(missing_path, np.ones(3)) is None
-        assert cache.load_raw_mesh(missing_path, np.ones(3)) is None
+        mount_recipe_session(client_missing, recipe_with_mesh, asset_cache=cache)
 
-    assert len(caught) == 1, f"Expected deduplicated single warning, got {len(caught)}"
-    msgs = cache.warning_messages()
-    assert len(msgs) == 1
-    assert "nonexistent_link.stl" in msgs[0]
+    mesh_warnings = [w for w in caught if "chamfered_prism.stl" in str(w.message)]
+    assert len(mesh_warnings) == 1, (
+        f"Expected deduplicated single warning for chamfered_prism.stl, got {len(mesh_warnings)}"
+    )
+    assert "chamfered_prism.stl" in _all_markdown_text(client_missing.gui)
 
-    recipe_path = _write_recipe(tmp_path / "recipe.yaml", with_obstacles=False)
-    recipe_data = prepare_recipe_view(recipe_path)
+    # (b) A separate valid session sharing the same cache must NOT leak that warning.
+    valid_scene_path = _write_mesh_free_scene_copy(tmp_path / "scene_no_mesh.yaml")
+    valid_recipe_dict = _reachable_recipe_dict(with_obstacles=False)
+    valid_recipe_dict["scene"] = str(valid_scene_path)
+    valid_recipe_path = tmp_path / "recipe_valid.yaml"
+    valid_recipe_path.write_text(
+        yaml.safe_dump(valid_recipe_dict, sort_keys=False), encoding="utf-8"
+    )
+    valid_recipe = prepare_recipe_view(valid_recipe_path)
+
+    client_valid = _FakeClientHandle(client_id=2)
+    mount_recipe_session(client_valid, valid_recipe, asset_cache=cache)
+    assert "chamfered_prism.stl" not in _all_markdown_text(client_valid.gui)
+
+
+# ---------------------------------------------------------------------------
+# 10. Astra review regressions — P1-04, P1-05, P1-06
+# ---------------------------------------------------------------------------
+
+
+def test_p1_04_sample_session_mounts_with_error_banner_when_sample_0_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, dataset_dir, _ = _build_small_dataset(tmp_path)
+    data = prepare_sample_view(dataset_dir)
+    assert len(data.entries) >= 2
+
+    real_loader = load_sample_snapshot
+    first_id = data.entries[0].sample_id
+
+    def _fail_first(entry: Any) -> Any:
+        if entry.sample_id == first_id:
+            raise ValueError("synthetic failure loading sample 0")
+        return real_loader(entry)
+
+    monkeypatch.setattr("multiarm_dataset_gen._view_viser.load_sample_snapshot", _fail_first)
+
     client = _FakeClientHandle(client_id=1)
-    mount_recipe_session(client, recipe_data, asset_cache=cache)
-    md = _all_markdown_text(client.gui)
-    assert "nonexistent_link.stl" in md
+    # Must mount cleanly rather than crashing on sample 0
+    mount_sample_session(client, data)
+
+    md = _all_markdown_text(client.gui).lower()
+    assert "error" in md or "failed" in md or "synthetic failure loading sample 0" in md
+
+    sample_dd = _find_dropdown(client.gui, "sample")
+    prev_btn = _find_button(client.gui, "prev")
+    next_btn = _find_button(client.gui, "next")
+
+    _run_without_deadlock(lambda: sample_dd.simulate_user_value(client, sample_dd.options[1]))
+    assert sample_dd.value == sample_dd.options[1]
+    assert prev_btn.disabled is False
+    assert next_btn.disabled is (len(data.entries) == 2)
+    assert any(name.startswith("/world") for name in client.scene.nodes)
+
+
+def test_p1_05_build_attempt_snapshot_rejects_invalid_initial_q(tmp_path: Path) -> None:
+    trace_path = _write_synthetic_diagnostic_bundle(
+        tmp_path / "diag_q.json",
+        include_all_five_buckets=False,
+    )
+    diag = prepare_diagnostic_view(trace_path)
+    base_trace = diag.bundle.traces[0]
+    base_trial = base_trace.world_trials[0]
+    nominal_q = (0.0, -1.5708, 1.2, -1.2, -1.5708, 0.0)
+
+    def _with_initial_q(new_initial_q: dict[str, tuple[float, ...]]) -> DiagnosticViewData:
+        bad_trial = replace(base_trial, initial_q=new_initial_q)
+        bad_trace = replace(base_trace, world_trials=(bad_trial,))
+        bad_bundle = replace(diag.bundle, traces=(bad_trace,))
+        return replace(diag, bundle=bad_bundle, samples_by_id={bad_trace.sample_id: bad_trace})
+
+    # Unknown arm id
+    with pytest.raises(ValueError):
+        build_attempt_snapshot(
+            _with_initial_q({"arm_a": nominal_q, "arm_b": nominal_q, "ghost_arm": nominal_q}),
+            "sample_000",
+            0,
+        )
+
+    # Wrong DOF
+    with pytest.raises(ValueError):
+        build_attempt_snapshot(
+            _with_initial_q({"arm_a": (0.0, 0.0), "arm_b": nominal_q}),
+            "sample_000",
+            0,
+        )
+
+    # Non-finite value
+    with pytest.raises(ValueError):
+        build_attempt_snapshot(
+            _with_initial_q({"arm_a": (float("nan"), *nominal_q[1:]), "arm_b": nominal_q}),
+            "sample_000",
+            0,
+        )
+
+
+def test_p1_06_prepare_diagnostic_view_rejects_duplicate_ids(tmp_path: Path) -> None:
+    # Duplicate sample_id across traces
+    dup_sample_path = _write_synthetic_diagnostic_bundle(
+        tmp_path / "dup_sample.json",
+        multi_attempt=True,
+    )
+    dup_sample_data = json.loads(dup_sample_path.read_text(encoding="utf-8"))
+    dup_sample_data["traces"][1]["sample_id"] = dup_sample_data["traces"][0]["sample_id"]
+    dup_sample_path.write_text(json.dumps(dup_sample_data), encoding="utf-8")
+    with pytest.raises(ValueError):
+        prepare_diagnostic_view(dup_sample_path)
+
+    # Duplicate attempt_idx within one trace
+    dup_attempt_path = _write_synthetic_diagnostic_bundle(
+        tmp_path / "dup_attempt.json",
+        multi_attempt=True,
+    )
+    dup_attempt_data = json.loads(dup_attempt_path.read_text(encoding="utf-8"))
+    dup_attempt_data["traces"][0]["world_trials"][1]["attempt_idx"] = 0
+    dup_attempt_path.write_text(json.dumps(dup_attempt_data), encoding="utf-8")
+    with pytest.raises(ValueError):
+        prepare_diagnostic_view(dup_attempt_path)

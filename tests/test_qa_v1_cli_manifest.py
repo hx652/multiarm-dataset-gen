@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -22,8 +23,15 @@ from multiarm_dataset_gen.config import (
 )
 from multiarm_dataset_gen.generate import generate_one
 from multiarm_dataset_gen.manifest import ManifestEntryRef, load_manifest_entries
-from multiarm_dataset_gen.output import load_diagnostic_trace
+from multiarm_dataset_gen.output import (
+    Manifest,
+    ManifestEntry,
+    ProvenanceMetadata,
+    load_diagnostic_trace,
+    write_dataset,
+)
 from multiarm_dataset_gen.sampling import draw_plan
+from multiarm_dataset_gen.score import AuditReport, StepDistanceStats
 from multiarm_dataset_gen.verify import VerifyStatus, verify_dataset
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -646,3 +654,178 @@ def test_cli_verify_rejects_zero_workers_with_exit_code_2_and_routes_manifest_ya
     assert cli.main(["verify", str(prob_path), "-j", "0"]) == 2
     assert cli.main(["verify", str(out_dir), "-j", "0"]) == 2
     assert cli.main(["verify", str(manifest_path)]) == 0
+
+
+# ---------------------------------------------------------------------------
+# 9. Astra review regressions — P0-01, P0-02, P1-07
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not REAL_SCENE_PATH.is_file(),
+    reason=f"Real pilot scene not available at {REAL_SCENE_PATH}",
+)
+def test_p0_01_cli_save_trace_rejects_nested_symlink_under_traces_dir(tmp_path: Path) -> None:
+    out_dir, suite_path, _ = _generate_valid_dataset(tmp_path)
+
+    external_dir = tmp_path / "external_research"
+    external_dir.mkdir()
+    sentinel = external_dir / "results.json"
+    sentinel.write_text('{"keep": true}', encoding="utf-8")
+
+    nested_link = out_dir / "traces" / "sub"
+    nested_link.parent.mkdir(parents=True, exist_ok=True)
+    nested_link.symlink_to(external_dir)
+
+    rc = cli.main(
+        [
+            "run",
+            str(suite_path),
+            "-o",
+            str(out_dir),
+            "--overwrite",
+            "--save-trace",
+            str(nested_link / "results.json"),
+        ]
+    )
+    assert rc != 0
+    assert sentinel.read_text(encoding="utf-8") == '{"keep": true}'
+
+
+@pytest.mark.parametrize("bad_scene_id", ["../escape", "/tmp/evil", "a/b"])
+def test_p0_02_write_dataset_rejects_unsafe_scene_id(tmp_path: Path, bad_scene_id: str) -> None:
+    suite_src = tmp_path / "suite.yaml"
+    suite_src.write_text("suite_version: '1.0'\n", encoding="utf-8")
+    recipe_src = tmp_path / "recipe.yaml"
+    recipe_src.write_text("recipe_version: '1.0'\n", encoding="utf-8")
+
+    out_dir = tmp_path / "out_ds"
+    empty_step = StepDistanceStats(count=0, min_m=None, p10_m=None, p50_m=None, p90_m=None)
+    report = AuditReport(
+        total_samples=1,
+        accepted_samples=1,
+        exhausted_samples=0,
+        world_acceptance=(),
+        arm_region_stats=(),
+        region_tvd=(),
+        same_region_step_m=empty_step,
+        cross_region_step_m=empty_step,
+    )
+    manifest = Manifest(
+        manifest_version="1.0",
+        suite_name="qa_suite",
+        robot_track="ur7e_2f85",
+        master_seed=1,
+        generator_version="0.1.0",
+        entries=(
+            ManifestEntry(
+                sample_id="s0",
+                scene_id="safe_scene",
+                tier="short",
+                split="dev",
+                sample_idx=0,
+                obstacle_count=0,
+                problem="problems/s0.yaml",
+            ),
+        ),
+    )
+    provenance = ProvenanceMetadata(
+        generator_version="0.1.0",
+        multiarm_world_schema_version="1.0",
+        created_at_utc="2026-12-19T00:00:00Z",
+    )
+
+    with pytest.raises(ValueError):
+        write_dataset(
+            out_dir,
+            manifest=manifest,
+            report=report,
+            suite_source=suite_src,
+            recipe_sources={bad_scene_id: recipe_src},
+            provenance=provenance,
+        )
+
+    assert not (tmp_path / "escape.yaml").exists()
+    assert not Path("/tmp/evil.yaml").exists()
+
+
+def _minimal_diagnostic_bundle_dict() -> dict[str, Any]:
+    return {
+        "format_version": "1.0",
+        "scene_paths": {},
+        "recipes": {},
+        "traces": [
+            {
+                "sample_id": "sample_000",
+                "scene_id": "tabletop_divider_mesh",
+                "tier": "short",
+                "split": "dev",
+                "sample_idx": 0,
+                "obstacle_count": 0,
+                "arm_region_sequences": {"arm_a": ["arm_a_zone"]},
+                "outcome": "accepted",
+                "accepted_attempt": 0,
+                "world_trials": [
+                    {
+                        "attempt_idx": 0,
+                        "succeeded": True,
+                        "rejection_reason": None,
+                        "obstacle_placement_retries": 0,
+                        "initial_q_retries": 0,
+                        "failed_arm_id": None,
+                        "failed_goal_idx": None,
+                        "pose_overrides_objects": {},
+                        "extra_obstacles": [],
+                        "initial_q": {"arm_a": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                        "goal_trials": [
+                            {
+                                "attempt_idx": 0,
+                                "arm_id": "arm_a",
+                                "goal_idx": 0,
+                                "retry_idx": 0,
+                                "region_id": "arm_a_zone",
+                                "local_xyz_m": [0.0, 0.0, 0.0],
+                                "world_xyz_m": [0.0, 0.0, 0.0],
+                                "world_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+                                "bucket": "passed",
+                                "colliding_object_id": None,
+                                "colliding_neighbor_arm_id": None,
+                                "ik_solution_count": 1,
+                                "feasible_ik_count": 1,
+                            }
+                        ],
+                    }
+                ],
+                "obstacles": [],
+                "alternating_start_phases": {},
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "bad_value"),
+    [
+        ("trace", "sample_idx", True),
+        ("trace", "sample_idx", 1.5),
+        ("trace", "sample_idx", None),
+        ("trace", "sample_id", None),
+        ("goal", "goal_idx", True),
+        ("goal", "goal_idx", 1.9),
+        ("goal", "goal_idx", None),
+    ],
+)
+def test_p1_07_load_diagnostic_trace_rejects_invalid_scalar_types(
+    tmp_path: Path, target: str, field: str, bad_value: Any
+) -> None:
+    bundle = _minimal_diagnostic_bundle_dict()
+    if target == "trace":
+        bundle["traces"][0][field] = bad_value
+    else:
+        bundle["traces"][0]["world_trials"][0]["goal_trials"][0][field] = bad_value
+
+    path = tmp_path / "bad_trace.json"
+    path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        load_diagnostic_trace(path)
