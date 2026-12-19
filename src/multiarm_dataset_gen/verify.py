@@ -264,7 +264,7 @@ def verify_problem(
     clearance_policy: mw.ClearancePolicy | None = None,
     dls_ik_seeds: int = 16,
     ik_seed: int = 0,
-    deep: bool = False,
+    deep: bool = True,
 ) -> ProblemVerificationResult:
     """Independently verify a single ``Problem`` YAML file using ``multiarm-world``.
 
@@ -280,8 +280,8 @@ def verify_problem(
       4. **已提供 ``ik_candidates`` 检查**：对每个目标中已给出的 ``ik_candidates``，
          核验关节限位、FK 位姿残差（对照 ``problem.rules``）与单臂静态无碰
          （不传 ``fixed_arms``）。
-      5. **深度可达性检查（仅 ``deep=True``）**：对未提供 ``ik_candidates`` 的目标重新
-         求解单臂静态可达性：
+      5. **深度可达性检查（默认 ``deep=True``；``deep=False`` 可跳过做快速结构校验）**：
+         对未提供 ``ik_candidates`` 的目标重新求解单臂静态可达性：
          - 支持解析 IK 的臂调用 ``ik_analytic``，经 ``within_position_limits`` 与
            ``check_single_arm_batch(arm, Q)``（不传 ``fixed_arms``）若无任何静态无碰解
            则报 ``FAILED``。
@@ -477,7 +477,7 @@ def verify_dataset(
     clearance_policy: mw.ClearancePolicy | None = None,
     dls_ik_seeds: int = 16,
     workers: int = 1,
-    deep: bool = False,
+    deep: bool = True,
 ) -> DatasetVerificationResult:
     """Independently verify every problem listed in `<dataset_dir>/manifest.yaml`.
 
