@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -85,10 +86,10 @@ def _atomic_write_text(path: Path, text: str) -> None:
             delete=False,
             suffix=".tmp",
         ) as fh:
+            tmp_path = Path(fh.name)
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-            tmp_path = Path(fh.name)
         os.replace(tmp_path, path)
     except Exception:
         if tmp_path is not None:
@@ -120,16 +121,61 @@ def _require_key(mapping: Mapping[str, Any], key: str, context: str) -> Any:
     return mapping[key]
 
 
+def _require_bool(value: Any, context: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{context} must be a boolean, got {type(value).__name__}")
+    return value
+
+
+def _require_int(value: Any, context: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{context} must be an integer, got {type(value).__name__}")
+    return value
+
+
+def _require_float(value: Any, context: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{context} must be a number, got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{context} must be finite, got {value!r}")
+    return fval
+
+
+def _parse_positive_dims(value: Any, shape: str, context: str) -> tuple[float, ...]:
+    if not isinstance(value, list):
+        raise ValueError(f"{context} must be a list")
+    expected_len = 3 if shape == "box" else 2
+    if len(value) != expected_len:
+        raise ValueError(f"{context} must have length {expected_len} for shape {shape!r}")
+    dims: list[float] = []
+    for idx, elem in enumerate(value):
+        fval = _require_float(elem, f"{context}[{idx}]")
+        if fval <= 0.0:
+            raise ValueError(f"{context}[{idx}] must be > 0, got {fval!r}")
+        dims.append(fval)
+    return tuple(dims)
+
+
 def _parse_vec3(value: Any, context: str) -> tuple[float, float, float]:
     if not isinstance(value, list) or len(value) != 3:
         raise ValueError(f"{context} must be a 3-element list")
-    return (float(value[0]), float(value[1]), float(value[2]))
+    return (
+        _require_float(value[0], f"{context}[0]"),
+        _require_float(value[1], f"{context}[1]"),
+        _require_float(value[2], f"{context}[2]"),
+    )
 
 
 def _parse_quat4(value: Any, context: str) -> tuple[float, float, float, float]:
     if not isinstance(value, list) or len(value) != 4:
         raise ValueError(f"{context} must be a 4-element list")
-    return (float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+    return (
+        _require_float(value[0], f"{context}[0]"),
+        _require_float(value[1], f"{context}[1]"),
+        _require_float(value[2], f"{context}[2]"),
+        _require_float(value[3], f"{context}[3]"),
+    )
 
 
 def _parse_rgba(value: Any, context: str) -> tuple[float, float, float, float] | None:
@@ -137,7 +183,12 @@ def _parse_rgba(value: Any, context: str) -> tuple[float, float, float, float] |
         return None
     if not isinstance(value, list) or len(value) != 4:
         raise ValueError(f"{context} must be null or a 4-element list")
-    return (float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+    return (
+        _require_float(value[0], f"{context}[0]"),
+        _require_float(value[1], f"{context}[1]"),
+        _require_float(value[2], f"{context}[2]"),
+        _require_float(value[3], f"{context}[3]"),
+    )
 
 
 def _parse_pose_record(data: Any, context: str) -> PoseRecord:
@@ -185,14 +236,13 @@ def _parse_obstacle_record(data: Any, context: str) -> ObstacleRecord:
     shape = _require_key(m, "shape", context)
     if shape not in ("box", "cylinder"):
         raise ValueError(f"Invalid obstacle shape {shape!r} in {context}")
-    dims_raw = _require_key(m, "dimensions_m", context)
-    if not isinstance(dims_raw, list):
-        raise ValueError(f"{context}.dimensions_m must be a list")
     return ObstacleRecord(
         obstacle_id=str(_require_key(m, "obstacle_id", context)),
         template_name=str(_require_key(m, "template_name", context)),
         shape=shape,
-        dimensions_m=tuple(float(v) for v in dims_raw),
+        dimensions_m=_parse_positive_dims(
+            _require_key(m, "dimensions_m", context), shape, f"{context}.dimensions_m"
+        ),
         rgba=_parse_rgba(m.get("rgba"), f"{context}.rgba"),
     )
 
@@ -202,13 +252,12 @@ def _parse_placed_obstacle_record(data: Any, context: str) -> PlacedObstacleReco
     shape = _require_key(m, "shape", context)
     if shape not in ("box", "cylinder"):
         raise ValueError(f"Invalid obstacle shape {shape!r} in {context}")
-    dims_raw = _require_key(m, "dimensions_m", context)
-    if not isinstance(dims_raw, list):
-        raise ValueError(f"{context}.dimensions_m must be a list")
     return PlacedObstacleRecord(
         obstacle_id=str(_require_key(m, "obstacle_id", context)),
         shape=shape,
-        dimensions_m=tuple(float(v) for v in dims_raw),
+        dimensions_m=_parse_positive_dims(
+            _require_key(m, "dimensions_m", context), shape, f"{context}.dimensions_m"
+        ),
         pose=_parse_pose_record(_require_key(m, "pose", context), f"{context}.pose"),
         rgba=_parse_rgba(m.get("rgba"), f"{context}.rgba"),
     )
@@ -260,19 +309,27 @@ def _parse_world_trial(data: Any, context: str) -> WorldTrial:
         raise ValueError(f"{context}.goal_trials must be a list")
 
     return WorldTrial(
-        attempt_idx=int(_require_key(m, "attempt_idx", context)),
-        succeeded=bool(_require_key(m, "succeeded", context)),
+        attempt_idx=_require_int(_require_key(m, "attempt_idx", context), f"{context}.attempt_idx"),
+        succeeded=_require_bool(_require_key(m, "succeeded", context), f"{context}.succeeded"),
         rejection_reason=rejection_reason,
         obstacle_placement_retries=(
             None
             if m.get("obstacle_placement_retries") is None
-            else int(m["obstacle_placement_retries"])
+            else _require_int(
+                m["obstacle_placement_retries"], f"{context}.obstacle_placement_retries"
+            )
         ),
         initial_q_retries=(
-            None if m.get("initial_q_retries") is None else int(m["initial_q_retries"])
+            None
+            if m.get("initial_q_retries") is None
+            else _require_int(m["initial_q_retries"], f"{context}.initial_q_retries")
         ),
         failed_arm_id=None if m.get("failed_arm_id") is None else str(m["failed_arm_id"]),
-        failed_goal_idx=None if m.get("failed_goal_idx") is None else int(m["failed_goal_idx"]),
+        failed_goal_idx=(
+            None
+            if m.get("failed_goal_idx") is None
+            else _require_int(m["failed_goal_idx"], f"{context}.failed_goal_idx")
+        ),
         pose_overrides_objects=overrides,
         extra_obstacles=extra_obs,
         initial_q=init_q,
@@ -376,6 +433,8 @@ def write_dataset(
     recipe_sources: Mapping[str, Path],
     provenance: ProvenanceMetadata,
     overwrite: bool = False,
+    suite_text: str | None = None,
+    recipe_texts: Mapping[str, str] | None = None,
 ) -> None:
     """Atomically publish provenance snapshots, `manifest.yaml`, and `report.yaml` to `output_dir`.
 
@@ -385,15 +444,17 @@ def write_dataset(
          ``FileExistsError``）。
       2. 在所有 ``Problem`` 已落盘并通过回环自检后调用本函数：先原子写出
          ``provenance/suite.yaml``、``provenance/recipes/<scene_id>.yaml``、
-         ``provenance/metadata.yaml``，最后原子发布 ``report.yaml`` 与 ``manifest.yaml``。
+         ``provenance/metadata.yaml``（若传入冻结文本快照则直接使用，避免运行期间源文件变动），
+         最后原子发布 ``report.yaml`` 与 ``manifest.yaml``。
 
     输入要求：
-      - ``suite_source`` 与 ``recipe_sources`` 中的源文件路径均须存在可读。
+      - ``suite_source`` 与 ``recipe_sources`` 中的源文件路径均须存在可读
+        （除非已传入对应冻结文本）。
       - ``manifest.entries`` 中所有 ``sample_id`` 全局唯一。
 
     边界情况与失败方式：
       - 若 ``output_dir`` 已存在且非空，同时 ``overwrite=False``，抛出 ``FileExistsError``。
-      - 若任一源配方文件不存在，抛出 ``FileNotFoundError``。
+      - 若任一源配方文件不存在且未提供冻结文本，抛出 ``FileNotFoundError``。
       - 若存在重复 ``sample_id``，抛出 ``ValueError``。
     """
     output_dir = Path(output_dir)
@@ -405,10 +466,11 @@ def write_dataset(
             f"Output directory {output_dir} already exists and is non-empty "
             "(pass overwrite=True to overwrite)"
         )
-    if not suite_source.is_file():
+    if suite_text is None and not suite_source.is_file():
         raise FileNotFoundError(f"Suite source file not found: {suite_source}")
     for scene_id, src_path in recipe_sources.items():
-        if not Path(src_path).is_file():
+        has_frozen = recipe_texts is not None and scene_id in recipe_texts
+        if not has_frozen and not Path(src_path).is_file():
             raise FileNotFoundError(
                 f"Recipe source file for scene {scene_id!r} not found: {src_path}"
             )
@@ -420,12 +482,17 @@ def write_dataset(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     prov_dir = output_dir / "provenance"
-    _atomic_write_text(prov_dir / "suite.yaml", suite_source.read_text(encoding="utf-8"))
+    frozen_suite = (
+        suite_text if suite_text is not None else suite_source.read_text(encoding="utf-8")
+    )
+    _atomic_write_text(prov_dir / "suite.yaml", frozen_suite)
     for scene_id, src_path in sorted(recipe_sources.items()):
-        _atomic_write_text(
-            prov_dir / "recipes" / f"{scene_id}.yaml",
-            Path(src_path).read_text(encoding="utf-8"),
+        frozen_recipe = (
+            recipe_texts[scene_id]
+            if recipe_texts is not None and scene_id in recipe_texts
+            else Path(src_path).read_text(encoding="utf-8")
         )
+        _atomic_write_text(prov_dir / "recipes" / f"{scene_id}.yaml", frozen_recipe)
     _atomic_write_text(
         prov_dir / "metadata.yaml",
         yaml.safe_dump(_to_plain_data(provenance), sort_keys=False, allow_unicode=True),
@@ -492,6 +559,10 @@ def load_diagnostic_trace(path: Path) -> DiagnosticBundle:
 
     root = _require_mapping(data, str(resolved))
     format_version = str(_require_key(root, "format_version", "DiagnosticBundle"))
+    if format_version != "1.0":
+        raise ValueError(
+            f"Unsupported DiagnosticBundle format_version {format_version!r} (expected '1.0')"
+        )
     scene_paths_raw = _require_mapping(
         _require_key(root, "scene_paths", "DiagnosticBundle"), "DiagnosticBundle.scene_paths"
     )

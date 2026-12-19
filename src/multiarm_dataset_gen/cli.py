@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -33,7 +36,7 @@ from .output import (
 )
 from .sampling import draw_plan
 from .score import ScoreAccumulator, make_report, merge, score
-from .trace import GoalOutcomeBucket, SampleOutcome, SampleTrace
+from .trace import GoalOutcomeBucket, SampleTrace
 from .verify import VerifyStatus, verify_dataset, verify_problem
 
 
@@ -191,6 +194,38 @@ class _RunWorkItem:
 _WORKER_SCENE_CACHE: dict[str, mw.SceneModel] = {}
 
 
+def _init_worker_cache() -> None:
+    _WORKER_SCENE_CACHE.clear()
+
+
+def _validate_trace_out_path(
+    trace_path: Path,
+    *,
+    input_files: Sequence[Path],
+    output_dir: Path | None = None,
+) -> Path:
+    resolved_trace = trace_path.resolve()
+    for src in input_files:
+        if resolved_trace == src.resolve():
+            raise ValueError(
+                f"Diagnostic trace path {trace_path} must not overwrite input file {src}."
+            )
+    if output_dir is not None:
+        resolved_out = output_dir.resolve()
+        if resolved_trace == resolved_out:
+            raise ValueError(
+                f"Diagnostic trace path {trace_path} must not equal output directory {output_dir}."
+            )
+        if resolved_trace.is_relative_to(resolved_out):
+            traces_root = resolved_out / "traces"
+            if not resolved_trace.is_relative_to(traces_root):
+                raise ValueError(
+                    f"Diagnostic trace path {trace_path} inside output_dir must be placed "
+                    f"under {traces_root}."
+                )
+    return resolved_trace
+
+
 def _build_problem_rules(spec: ProblemRulesSpec) -> mw.ProblemRules:
     return mw.ProblemRules(
         position_tolerance_m=spec.position_tolerance_m,
@@ -210,6 +245,7 @@ def _get_git_commit() -> str | None:
     try:
         res = subprocess.run(
             ["git", "rev-parse", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
             capture_output=True,
             text=True,
             check=True,
@@ -223,16 +259,17 @@ def _get_git_commit() -> str | None:
 
 def _execute_run_item(
     item: _RunWorkItem,
-) -> tuple[ManifestEntry | None, ScoreAccumulator, SampleTrace | None]:
+) -> tuple[ManifestEntry | None, ScoreAccumulator, SampleTrace | None, str | None]:
     recipe = Recipe.model_validate_json(item.recipe_json)
     rules_spec = ProblemRulesSpec.model_validate_json(item.rules_spec_json)
     budgets = SamplingBudgets.model_validate_json(item.budgets_json)
     rules = _build_problem_rules(rules_spec)
 
-    scene_model = _WORKER_SCENE_CACHE.get(recipe.scene_id)
+    cache_key = str(Path(recipe.scene).resolve())
+    scene_model = _WORKER_SCENE_CACHE.get(cache_key)
     if scene_model is None:
-        scene_model = mw.SceneModel.load_file(recipe.scene)
-        _WORKER_SCENE_CACHE[recipe.scene_id] = scene_model
+        scene_model = mw.SceneModel.load_file(cache_key)
+        _WORKER_SCENE_CACHE[cache_key] = scene_model
 
     plan = draw_plan(
         recipe,
@@ -254,6 +291,7 @@ def _execute_run_item(
     acc = score(trace, recipe)
 
     entry: ManifestEntry | None = None
+    exhausted_id: str | None = None
     if problem is not None:
         rel_path = Path("problems") / recipe.scene_id / item.tier / item.split / (
             f"{plan.sample_id}.yaml"
@@ -268,7 +306,30 @@ def _execute_run_item(
             obstacle_count=len(plan.obstacles),
             problem=rel_path.as_posix(),
         )
-    return entry, acc, (trace if item.keep_trace else None)
+    else:
+        exhausted_id = plan.sample_id
+    return entry, acc, (trace if item.keep_trace else None), exhausted_id
+
+
+def _publish_staging_dir(staging_dir: Path, output_dir: Path, *, overwrite: bool) -> None:
+    if not output_dir.exists():
+        os.rename(staging_dir, output_dir)
+        return
+    if not overwrite:
+        raise FileExistsError(
+            f"Output directory {output_dir} already exists (pass --overwrite to overwrite)."
+        )
+    backup_dir = Path(
+        tempfile.mkdtemp(prefix=f".{output_dir.name}.backup_", dir=output_dir.parent)
+    )
+    backup_dir.rmdir()
+    os.rename(output_dir, backup_dir)
+    try:
+        os.rename(staging_dir, output_dir)
+    except Exception:
+        os.rename(backup_dir, output_dir)
+        raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -292,20 +353,36 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         return 1
 
+    # Freeze suite and recipe text snapshots up front before generation begins.
+    suite_text = suite_path.read_text(encoding="utf-8")
     suite = load_suite(suite_path)
     recipes_by_id: dict[str, Recipe] = {}
     recipe_sources: dict[str, Path] = {}
+    recipe_texts: dict[str, str] = {}
     for recipe_path_str in suite.recipes:
-        recipe_path = Path(recipe_path_str)
+        recipe_path = Path(recipe_path_str).resolve()
+        frozen_recipe_text = recipe_path.read_text(encoding="utf-8")
         recipe = load_recipe(recipe_path)
         if recipe.scene_id in recipes_by_id:
             print(f"Error: duplicate scene_id {recipe.scene_id!r} in suite.", file=sys.stderr)
             return 1
         recipes_by_id[recipe.scene_id] = recipe
         recipe_sources[recipe.scene_id] = recipe_path
+        recipe_texts[recipe.scene_id] = frozen_recipe_text
 
-    output_dir.mkdir(parents=True, exist_ok=True)
     keep_trace = args.save_trace is not None
+    trace_out_path: Path | None = None
+    if keep_trace:
+        trace_out_path = _validate_trace_out_path(
+            Path(args.save_trace),
+            input_files=[suite_path, *recipe_sources.values()],
+            output_dir=output_dir,
+        )
+
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(
+        tempfile.mkdtemp(prefix=f".{output_dir.name}.staging_", dir=output_dir.parent)
+    )
     rules_spec_json = suite.default_rules.model_dump_json()
     budgets_json = suite.budgets.model_dump_json()
 
@@ -326,7 +403,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                             master_seed=suite.master_seed,
                             rules_spec_json=rules_spec_json,
                             budgets_json=budgets_json,
-                            output_dir=str(output_dir),
+                            output_dir=str(staging_dir),
                             keep_trace=keep_trace,
                         )
                     )
@@ -336,76 +413,93 @@ def _cmd_run(args: argparse.Namespace) -> int:
     traces: list[SampleTrace] = []
     exhausted_ids: list[str] = []
 
-    if args.workers == 1:
-        _WORKER_SCENE_CACHE.clear()
-        results_iter = (_execute_run_item(item) for item in work_items)
-        for entry, acc, trace in results_iter:
-            accumulators.append(acc)
-            if trace is not None:
-                traces.append(trace)
-                if trace.outcome == SampleOutcome.EXHAUSTED:
-                    exhausted_ids.append(trace.sample_id)
-            if entry is None and trace is None:
-                exhausted_ids.append("<unknown>")
-            elif entry is not None:
-                entries.append(entry)
-    else:
-        with ProcessPoolExecutor(max_workers=args.workers) as pool:
-            for entry, acc, trace in pool.map(_execute_run_item, work_items):
+    try:
+        if args.workers == 1:
+            _init_worker_cache()
+            for entry, acc, trace, exhausted_id in (
+                _execute_run_item(item) for item in work_items
+            ):
                 accumulators.append(acc)
                 if trace is not None:
                     traces.append(trace)
-                    if trace.outcome == SampleOutcome.EXHAUSTED:
-                        exhausted_ids.append(trace.sample_id)
-                if entry is None and trace is None:
-                    exhausted_ids.append("<unknown>")
+                if exhausted_id is not None:
+                    exhausted_ids.append(exhausted_id)
                 elif entry is not None:
                     entries.append(entry)
+        else:
+            with ProcessPoolExecutor(
+                max_workers=args.workers,
+                initializer=_init_worker_cache,
+            ) as pool:
+                for entry, acc, trace, exhausted_id in pool.map(_execute_run_item, work_items):
+                    accumulators.append(acc)
+                    if trace is not None:
+                        traces.append(trace)
+                    if exhausted_id is not None:
+                        exhausted_ids.append(exhausted_id)
+                    elif entry is not None:
+                        entries.append(entry)
 
-    merged_acc = merge(accumulators)
-    report = make_report(merged_acc, recipes=recipes_by_id)
+        merged_acc = merge(accumulators)
+        report = make_report(merged_acc, recipes=recipes_by_id)
 
-    if keep_trace:
+        if report.exhausted_samples > 0:
+            if trace_out_path is not None and not trace_out_path.is_relative_to(output_dir):
+                write_diagnostic_trace(
+                    traces,
+                    trace_out_path,
+                    scene_paths={sid: r.scene for sid, r in recipes_by_id.items()},
+                    recipes=recipes_by_id,
+                )
+            print(
+                f"Error: {report.exhausted_samples}/{report.total_samples} sample(s) exhausted "
+                f"sampling budgets (examples: {exhausted_ids[:5]}).",
+                file=sys.stderr,
+            )
+            return 1
+
+        entries.sort(key=lambda e: (e.scene_id, e.tier, e.split, e.sample_idx))
+        manifest = Manifest(
+            manifest_version="1.0",
+            suite_name=suite.suite_name,
+            robot_track=suite.robot_track,
+            master_seed=suite.master_seed,
+            generator_version=__version__,
+            entries=tuple(entries),
+        )
+        provenance = ProvenanceMetadata(
+            generator_version=__version__,
+            multiarm_world_schema_version=mw.SCHEMA_VERSION,
+            created_at_utc=datetime.now(UTC).isoformat(),
+            git_commit=_get_git_commit(),
+        )
+        write_dataset(
+            staging_dir,
+            manifest=manifest,
+            report=report,
+            suite_source=suite_path,
+            recipe_sources=recipe_sources,
+            provenance=provenance,
+            overwrite=True,
+            suite_text=suite_text,
+            recipe_texts=recipe_texts,
+        )
+        _publish_staging_dir(staging_dir, output_dir, overwrite=args.overwrite)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    else:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    if trace_out_path is not None:
         write_diagnostic_trace(
             traces,
-            Path(args.save_trace),
+            trace_out_path,
             scene_paths={sid: r.scene for sid, r in recipes_by_id.items()},
             recipes=recipes_by_id,
         )
 
-    if report.exhausted_samples > 0:
-        print(
-            f"Error: {report.exhausted_samples}/{report.total_samples} sample(s) exhausted "
-            f"sampling budgets (examples: {exhausted_ids[:5]}).",
-            file=sys.stderr,
-        )
-        return 1
-
-    entries.sort(key=lambda e: (e.scene_id, e.tier, e.split, e.sample_idx))
-    manifest = Manifest(
-        manifest_version="1.0",
-        suite_name=suite.suite_name,
-        robot_track=suite.robot_track,
-        master_seed=suite.master_seed,
-        generator_version=__version__,
-        entries=tuple(entries),
-    )
-    provenance = ProvenanceMetadata(
-        generator_version=__version__,
-        multiarm_world_schema_version=mw.SCHEMA_VERSION,
-        created_at_utc=datetime.now(UTC).isoformat(),
-        git_commit=_get_git_commit(),
-    )
-    # output_dir was already validated empty (or --overwrite set) before writing problems/.
-    write_dataset(
-        output_dir,
-        manifest=manifest,
-        report=report,
-        suite_source=suite_path,
-        recipe_sources=recipe_sources,
-        provenance=provenance,
-        overwrite=True,
-    )
     print(
         f"Generated {len(entries)} problems into {output_dir} "
         f"(accepted={report.accepted_samples}, exhausted={report.exhausted_samples})."
@@ -421,9 +515,13 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
         print(f"Error: --num-samples must be >= 1, got {args.num_samples!r}.", file=sys.stderr)
         return 2
 
-    recipe = load_recipe(args.recipe)
+    recipe_path = Path(args.recipe).resolve()
+    input_files = [recipe_path]
+    recipe = load_recipe(recipe_path)
     if args.suite:
-        suite = load_suite(args.suite)
+        suite_path = Path(args.suite).resolve()
+        input_files.append(suite_path)
+        suite = load_suite(suite_path)
         rules_spec = suite.default_rules
         budgets = suite.budgets
         master_seed = args.seed if args.seed is not None else suite.master_seed
@@ -445,6 +543,10 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
         master_seed = args.seed if args.seed is not None else 0
         tier_name = args.tier if args.tier is not None else "dry_run"
         num_goals = 4
+
+    trace_out_path: Path | None = None
+    if args.trace_out:
+        trace_out_path = _validate_trace_out_path(Path(args.trace_out), input_files=input_files)
 
     rules = _build_problem_rules(rules_spec)
     scene_model = mw.SceneModel.load_file(recipe.scene)
@@ -482,10 +584,10 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
         counts = " ".join(f"{b.value}={row.bucket_counts[b]}" for b in GoalOutcomeBucket)
         print(f"  {row.arm_id}/{row.region_id} (total={row.total_proposals}): {counts}")
 
-    if args.trace_out:
+    if trace_out_path is not None:
         write_diagnostic_trace(
             traces,
-            Path(args.trace_out),
+            trace_out_path,
             scene_paths={recipe.scene_id: recipe.scene},
             recipes={recipe.scene_id: recipe},
         )
@@ -509,6 +611,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             f"failed={res.failed_problems}, inconclusive={res.inconclusive_problems}, "
             f"total={res.total_problems}"
         )
+        non_passed = [r for r in res.results if r.status != VerifyStatus.PASSED]
+        for r in non_passed[:10]:
+            detail = (
+                r.errors[0]
+                if r.errors
+                else (r.warnings[0] if r.warnings else "no details")
+            )
+            print(f"  {r.status.value} {r.sample_id}: {detail}", file=sys.stderr)
         return 0 if res.valid else 1
 
     single = verify_problem(
@@ -540,10 +650,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 0
-    if args.command == "run":
-        return _cmd_run(args)
-    if args.command == "dry-run":
-        return _cmd_dry_run(args)
-    if args.command == "verify":
-        return _cmd_verify(args)
+    try:
+        if args.command == "run":
+            return _cmd_run(args)
+        if args.command == "dry-run":
+            return _cmd_dry_run(args)
+        if args.command == "verify":
+            return _cmd_verify(args)
+    except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     raise NotImplementedError(f"Command '{args.command}' is not yet implemented.")

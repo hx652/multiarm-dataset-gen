@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -129,7 +130,12 @@ def _format_geometry_name(world: mw.WorldModel, geometry_index: int) -> str:
 
 
 def _make_ik_rng(ik_seed: int, sample_id: str, arm_id: str, goal_idx: int) -> np.random.Generator:
-    digest = hashlib.sha256(f"{ik_seed}|{sample_id}|{arm_id}|{goal_idx}".encode()).digest()
+    payload = json.dumps(
+        [ik_seed, sample_id, arm_id, goal_idx],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
     seed = int.from_bytes(digest[:16], byteorder="big", signed=False)
     return np.random.Generator(np.random.PCG64(seed))
 
@@ -207,14 +213,21 @@ def _check_deep_goal_reachability(
     prefix = f"arm '{arm_info.id}' goal {goal_idx}"
 
     if arm_info.supports_analytic_ik:
+        pos_tol = problem.rules.position_tolerance_m
+        ori_tol = problem.rules.orientation_tolerance_rad
         branches = query.ik_analytic(arm_info, target_pose, reference_q=initial_q)
-        valid_rows = [
-            branches[i]
-            for i in range(branches.shape[0])
-            if world.within_position_limits(arm_info, branches[i])
-        ]
+        valid_rows: list[NDArray[np.float64]] = []
+        for i in range(branches.shape[0]):
+            q_branch = branches[i]
+            if not world.within_position_limits(arm_info, q_branch):
+                continue
+            err = mw.pose_error(query.fk(arm_info, q_branch), target_pose)
+            if err.position_error_m <= pos_tol and err.orientation_error_rad <= ori_tol:
+                valid_rows.append(q_branch)
         if not valid_rows:
-            errors.append(f"{prefix}: analytic IK found no joint-limit-feasible solution.")
+            errors.append(
+                f"{prefix}: analytic IK found no joint-limit- and tolerance-feasible solution."
+            )
             return False
         q_valid = np.stack(valid_rows, axis=0)
         colliding = query.check_single_arm_batch(arm_info, q_valid)
@@ -436,7 +449,7 @@ def verify_problem(
     )
 
 
-def _load_manifest_entries(manifest_path: Path) -> list[tuple[str, str]]:
+def _load_manifest_entries(manifest_path: Path, dataset_root: Path) -> list[tuple[str, str]]:
     try:
         raw_text = manifest_path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -452,10 +465,18 @@ def _load_manifest_entries(manifest_path: Path) -> list[tuple[str, str]]:
     if not isinstance(data, dict):
         raise ValueError(f"Manifest '{manifest_path}' must be a YAML mapping.")
 
-    entries = data.get("entries")
-    if not isinstance(entries, list):
-        raise ValueError(f"Manifest '{manifest_path}' must contain a list field 'entries'.")
+    version = data.get("manifest_version")
+    if version != "1.0":
+        raise ValueError(
+            f"Unsupported manifest_version {version!r} in '{manifest_path}' (expected '1.0')."
+        )
 
+    entries = data.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"Manifest '{manifest_path}' must contain a non-empty list 'entries'.")
+
+    resolved_root = dataset_root.resolve()
+    seen_sample_ids: set[str] = set()
     parsed: list[tuple[str, str]] = []
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
@@ -464,8 +485,23 @@ def _load_manifest_entries(manifest_path: Path) -> list[tuple[str, str]]:
         rel_problem = entry.get("problem")
         if not isinstance(sample_id, str) or not sample_id:
             raise ValueError(f"Manifest entry #{idx} must have a non-empty string 'sample_id'.")
+        if sample_id in seen_sample_ids:
+            raise ValueError(f"Duplicate sample_id {sample_id!r} in manifest '{manifest_path}'.")
+        seen_sample_ids.add(sample_id)
+
         if not isinstance(rel_problem, str) or not rel_problem:
             raise ValueError(f"Manifest entry #{idx} must have a non-empty string 'problem'.")
+        rel_path = Path(rel_problem)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise ValueError(
+                f"Manifest entry #{idx} problem path must be a relative path inside dataset "
+                f"directory, got {rel_problem!r}."
+            )
+        resolved_problem = (resolved_root / rel_path).resolve()
+        if not resolved_problem.is_relative_to(resolved_root):
+            raise ValueError(
+                f"Manifest entry #{idx} problem path escapes dataset directory: {rel_problem!r}."
+            )
         parsed.append((sample_id, rel_problem))
     return parsed
 
@@ -511,7 +547,7 @@ def verify_dataset(
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Manifest file not found: {manifest_path}")
 
-    entries = _load_manifest_entries(manifest_path)
+    entries = _load_manifest_entries(manifest_path, root)
 
     def _run_one(item: tuple[str, str]) -> ProblemVerificationResult:
         entry_sample_id, rel_problem = item
@@ -529,6 +565,18 @@ def verify_dataset(
                 problem_path=problem_path,
                 status=result.status,
                 errors=result.errors,
+                warnings=result.warnings,
+            )
+        if result.sample_id != entry_sample_id:
+            mismatch_err = (
+                f"Manifest sample_id mismatch: manifest has '{entry_sample_id}', "
+                f"problem file has '{result.sample_id}'."
+            )
+            return ProblemVerificationResult(
+                sample_id=entry_sample_id,
+                problem_path=problem_path,
+                status=VerifyStatus.FAILED,
+                errors=(*result.errors, mismatch_err),
                 warnings=result.warnings,
             )
         return result
