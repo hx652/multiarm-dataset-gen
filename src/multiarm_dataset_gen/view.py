@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 import warnings
 from collections import Counter
@@ -1032,6 +1033,7 @@ def _format_bucket_markdown(
 
 def _mount_recipe_ui(server: Any, data: RecipeViewData) -> None:
     query = data.world.create_query()
+    lock = threading.Lock()
     server.scene.add_grid("/grid", width=4.0, height=4.0, cell_size=0.25)
 
     with server.gui.add_folder("Recipe View (Read-Only)"):
@@ -1045,11 +1047,12 @@ def _mount_recipe_ui(server: Any, data: RecipeViewData) -> None:
         show_regions = server.gui.add_checkbox("Show regions & obstacle zone", initial_value=True)
 
     def _refresh() -> None:
-        _render_world(server, data.world, query, data.nominal_q_all, geom_toggle.value)
-        if show_regions.value:
-            _render_regions(server, data.regions, data.obstacle_zone)
-        else:
-            server.scene.remove_by_name("/overlays")
+        with lock:
+            _render_world(server, data.world, query, data.nominal_q_all, geom_toggle.value)
+            if show_regions.value:
+                _render_regions(server, data.regions, data.obstacle_zone)
+            else:
+                server.scene.remove_by_name("/overlays")
 
     geom_toggle.on_click(lambda _e: _refresh())
     show_regions.on_update(lambda _e: _refresh())
@@ -1061,6 +1064,7 @@ def _mount_diagnostic_ui(
     data: DiagnosticViewData,
     initial_layer: DiagnosticLayer,
 ) -> None:
+    lock = threading.Lock()
     server.scene.add_grid("/grid", width=4.0, height=4.0, cell_size=0.25)
     sample_ids = list(data.samples_by_id.keys())
     cloud_labels = [
@@ -1093,7 +1097,7 @@ def _mount_diagnostic_ui(
         )
         summary_md = server.gui.add_markdown("")
 
-    def _sync_attempt_options() -> None:
+    def _sync_attempt_options_unlocked() -> None:
         if not sample_ids:
             attempt_dropdown.options = ["(none)"]
             attempt_dropdown.value = "(none)"
@@ -1104,7 +1108,7 @@ def _mount_diagnostic_ui(
         if attempt_dropdown.value not in opts and opts:
             attempt_dropdown.value = opts[0]
 
-    def _refresh() -> None:
+    def _refresh_unlocked() -> None:
         is_agg = layer_toggle.value == DiagnosticLayer.REGION_AGGREGATED.value
         cloud_dropdown.visible = is_agg
         sample_dropdown.visible = not is_agg
@@ -1114,16 +1118,26 @@ def _mount_diagnostic_ui(
             if not data.region_clouds:
                 server.scene.remove_by_name("/world")
                 server.scene.remove_by_name("/points")
+                server.scene.remove_by_name("/overlays")
                 summary_md.content = "_No goal trials found in trace._"
                 return
             idx = cloud_labels.index(cloud_dropdown.value)
             cloud = data.region_clouds[idx]
             world = data.nominal_worlds.get(cloud.scene_id)
+            recipe = data.recipes_by_scene.get(cloud.scene_id)
             if world is not None:
                 q_all = data.nominal_q_by_scene[cloud.scene_id]
                 _render_world(server, world, world.create_query(), q_all, geom_toggle.value)
+                if recipe is not None and cloud.region_id in recipe.regions:
+                    reg_view = _region_to_view(
+                        world, cloud.region_id, recipe.regions[cloud.region_id]
+                    )
+                    _render_regions(server, (reg_view,), None)
+                else:
+                    server.scene.remove_by_name("/overlays")
             else:
                 server.scene.remove_by_name("/world")
+                server.scene.remove_by_name("/overlays")
             _render_point_clouds(server, cloud.passed_points_world, cloud.failed_points_world)
             summary_md.content = (
                 f"**Aggregated:** `{cloud.scene_id}` / `{cloud.arm_id}` / `{cloud.region_id}`\n\n"
@@ -1134,11 +1148,34 @@ def _mount_diagnostic_ui(
         if not sample_ids or attempt_dropdown.value == "(none)":
             server.scene.remove_by_name("/world")
             server.scene.remove_by_name("/points")
+            server.scene.remove_by_name("/overlays")
             summary_md.content = "_No sample attempts found in trace._"
             return
 
         snap = build_attempt_snapshot(data, sample_dropdown.value, int(attempt_dropdown.value))
         _render_world(server, snap.world, snap.world.create_query(), snap.q_all, geom_toggle.value)
+        recipe = data.recipes_by_scene.get(snap.scene_id)
+        if recipe is not None:
+            sample_trace = data.samples_by_id[snap.sample_id]
+            active_region_ids = sorted(
+                {gt.region_id for gt in snap.trial.goal_trials if gt.region_id in recipe.regions}
+                or {
+                    rid
+                    for seq in sample_trace.arm_region_sequences.values()
+                    for rid in seq
+                    if rid in recipe.regions
+                }
+            )
+            if active_region_ids:
+                reg_views = tuple(
+                    _region_to_view(snap.world, rid, recipe.regions[rid])
+                    for rid in active_region_ids
+                )
+                _render_regions(server, reg_views, None)
+            else:
+                server.scene.remove_by_name("/overlays")
+        else:
+            server.scene.remove_by_name("/overlays")
         _render_point_clouds(server, snap.passed_points_world, snap.failed_points_world)
         status = (
             "SUCCEEDED"
@@ -1151,20 +1188,27 @@ def _mount_diagnostic_ui(
             + _format_bucket_markdown(snap.bucket_counts)
         )
 
-    def _on_sample_change(_e: Any) -> None:
-        _sync_attempt_options()
-        _refresh()
+    def _refresh() -> None:
+        with lock:
+            _refresh_unlocked()
 
-    _sync_attempt_options()
+    def _on_sample_change(_e: Any) -> None:
+        with lock:
+            _sync_attempt_options_unlocked()
+            _refresh_unlocked()
+
+    with lock:
+        _sync_attempt_options_unlocked()
+        _refresh_unlocked()
     layer_toggle.on_click(lambda _e: _refresh())
     geom_toggle.on_click(lambda _e: _refresh())
     cloud_dropdown.on_update(lambda _e: _refresh())
     sample_dropdown.on_update(_on_sample_change)
     attempt_dropdown.on_update(lambda _e: _refresh())
-    _refresh()
 
 
 def _mount_sample_ui(server: Any, data: SampleViewData) -> None:
+    lock = threading.Lock()
     server.scene.add_grid("/grid", width=4.0, height=4.0, cell_size=0.25)
     sample_labels = [entry.sample_id for entry in data.entries]
     state: dict[str, Any] = {"index": 0, "snapshot": None, "query": None, "q_all": None}
@@ -1208,7 +1252,14 @@ def _mount_sample_ui(server: Any, data: SampleViewData) -> None:
                 )
                 server.scene.add_label(f"{node}_label", text=f"{arm_id}:{goal_idx}", position=pos)
 
-    def _load_index(idx: int) -> None:
+    def _sync_goal_options_unlocked(snap: SampleSnapshot) -> None:
+        arm_id = arm_dropdown.value
+        num_goals = len(snap.goal_poses_world.get(arm_id, ()))
+        opts = ["initial_q", *[str(i) for i in range(num_goals)]]
+        goal_dropdown.options = opts
+        goal_dropdown.value = "initial_q"
+
+    def _load_index_unlocked(idx: int) -> None:
         idx = max(0, min(len(data.entries) - 1, idx))
         state["index"] = idx
         sample_dropdown.value = sample_labels[idx]
@@ -1220,7 +1271,7 @@ def _mount_sample_ui(server: Any, data: SampleViewData) -> None:
         arm_ids = list(snap.world.arm_ids)
         arm_dropdown.options = arm_ids
         arm_dropdown.value = arm_ids[0]
-        _sync_goal_options(snap)
+        _sync_goal_options_unlocked(snap)
         _render_goal_frames(snap)
         _render_world(server, snap.world, state["query"], state["q_all"], geom_toggle.value)
         sample_info_md.content = (
@@ -1231,14 +1282,7 @@ def _mount_sample_ui(server: Any, data: SampleViewData) -> None:
         )
         ik_status_md.content = "_Showing `initial_q`._"
 
-    def _sync_goal_options(snap: SampleSnapshot) -> None:
-        arm_id = arm_dropdown.value
-        num_goals = len(snap.goal_poses_world.get(arm_id, ()))
-        opts = ["initial_q", *[str(i) for i in range(num_goals)]]
-        goal_dropdown.options = opts
-        goal_dropdown.value = "initial_q"
-
-    def _apply_ik_selection() -> None:
+    def _apply_ik_selection_unlocked() -> None:
         snap: SampleSnapshot = state["snapshot"]
         query: mw.WorldQuery = state["query"]
         q_all = snap.initial_q_all.copy()
@@ -1258,31 +1302,43 @@ def _mount_sample_ui(server: Any, data: SampleViewData) -> None:
         _render_world(server, snap.world, query, q_all, geom_toggle.value)
 
     def _on_dropdown(_e: Any) -> None:
-        target_idx = sample_labels.index(sample_dropdown.value)
-        if target_idx != state["index"]:
-            _load_index(target_idx)
+        with lock:
+            target_idx = sample_labels.index(sample_dropdown.value)
+            if target_idx != state["index"]:
+                _load_index_unlocked(target_idx)
+
+    def _on_step(delta: int) -> None:
+        with lock:
+            _load_index_unlocked(state["index"] + delta)
+
+    def _on_geom(_e: Any) -> None:
+        with lock:
+            _render_world(
+                server,
+                state["snapshot"].world,
+                state["query"],
+                state["q_all"],
+                geom_toggle.value,
+            )
 
     def _on_arm_change(_e: Any) -> None:
-        snap: SampleSnapshot = state["snapshot"]
-        _sync_goal_options(snap)
-        _apply_ik_selection()
+        with lock:
+            snap: SampleSnapshot = state["snapshot"]
+            _sync_goal_options_unlocked(snap)
+            _apply_ik_selection_unlocked()
 
+    def _on_goal_change(_e: Any) -> None:
+        with lock:
+            _apply_ik_selection_unlocked()
+
+    with lock:
+        _load_index_unlocked(0)
     sample_dropdown.on_update(_on_dropdown)
-    prev_btn.on_click(lambda _e: _load_index(state["index"] - 1))
-    next_btn.on_click(lambda _e: _load_index(state["index"] + 1))
-    geom_toggle.on_click(
-        lambda _e: _render_world(
-            server,
-            state["snapshot"].world,
-            state["query"],
-            state["q_all"],
-            geom_toggle.value,
-        )
-    )
+    prev_btn.on_click(lambda _e: _on_step(-1))
+    next_btn.on_click(lambda _e: _on_step(1))
+    geom_toggle.on_click(_on_geom)
     arm_dropdown.on_update(_on_arm_change)
-    goal_dropdown.on_update(lambda _e: _apply_ik_selection())
-
-    _load_index(0)
+    goal_dropdown.on_update(_on_goal_change)
 
 
 # ---------------------------------------------------------------------------

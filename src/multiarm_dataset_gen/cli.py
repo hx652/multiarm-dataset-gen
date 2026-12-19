@@ -199,6 +199,43 @@ def _init_worker_cache() -> None:
     _WORKER_SCENE_CACHE.clear()
 
 
+def _is_recognized_dataset_dir(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink() and (path / "manifest.yaml").is_file()
+
+
+def _validate_output_dir(
+    output_dir: Path,
+    *,
+    overwrite: bool,
+    protected_paths: Sequence[Path],
+) -> None:
+    if output_dir.is_symlink():
+        raise ValueError(f"Output directory must not be a symlink: {output_dir}")
+    resolved_out = output_dir.resolve()
+    for src in protected_paths:
+        resolved_src = src.resolve()
+        if resolved_src == resolved_out or resolved_src.is_relative_to(resolved_out):
+            raise ValueError(
+                f"Output directory {output_dir} must not contain input file {src}."
+            )
+    if not output_dir.exists():
+        return
+    if not output_dir.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {output_dir}")
+    if not any(output_dir.iterdir()):
+        return
+    if not overwrite:
+        raise FileExistsError(
+            f"Output directory {output_dir} already exists and is non-empty "
+            "(pass --overwrite to overwrite)."
+        )
+    if not _is_recognized_dataset_dir(output_dir):
+        raise ValueError(
+            f"Refusing to overwrite non-dataset directory {output_dir} "
+            "(missing manifest.yaml)."
+        )
+
+
 def _validate_trace_out_path(
     trace_path: Path,
     *,
@@ -316,9 +353,14 @@ def _publish_staging_dir(staging_dir: Path, output_dir: Path, *, overwrite: bool
     if not output_dir.exists():
         os.rename(staging_dir, output_dir)
         return
-    if not overwrite:
+    is_empty = output_dir.is_dir() and not any(output_dir.iterdir())
+    if not is_empty and not overwrite:
         raise FileExistsError(
             f"Output directory {output_dir} already exists (pass --overwrite to overwrite)."
+        )
+    if not is_empty and not _is_recognized_dataset_dir(output_dir):
+        raise ValueError(
+            f"Refusing to overwrite non-dataset directory {output_dir} (missing manifest.yaml)."
         )
     backup_dir = Path(
         tempfile.mkdtemp(prefix=f".{output_dir.name}.backup_", dir=output_dir.parent)
@@ -345,14 +387,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     suite_path = Path(args.suite).resolve()
-    output_dir = Path(args.output).resolve()
-    if output_dir.exists() and any(output_dir.iterdir()) and not args.overwrite:
-        print(
-            f"Error: output directory {output_dir} already exists and is non-empty "
-            "(pass --overwrite to overwrite).",
-            file=sys.stderr,
-        )
-        return 1
+    raw_output_dir = Path(args.output)
+    if raw_output_dir.is_symlink():
+        raise ValueError(f"Output directory must not be a symlink: {raw_output_dir}")
+    output_dir = raw_output_dir.resolve()
 
     # Freeze suite and recipe text snapshots up front before generation begins.
     suite_text = suite_path.read_text(encoding="utf-8")
@@ -360,6 +398,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     recipes_by_id: dict[str, Recipe] = {}
     recipe_sources: dict[str, Path] = {}
     recipe_texts: dict[str, str] = {}
+    protected_inputs: list[Path] = [suite_path]
     for recipe_path_str in suite.recipes:
         recipe_path = Path(recipe_path_str).resolve()
         frozen_recipe_text = recipe_path.read_text(encoding="utf-8")
@@ -370,15 +409,26 @@ def _cmd_run(args: argparse.Namespace) -> int:
         recipes_by_id[recipe.scene_id] = recipe
         recipe_sources[recipe.scene_id] = recipe_path
         recipe_texts[recipe.scene_id] = frozen_recipe_text
+        protected_inputs.append(recipe_path)
+        protected_inputs.append(Path(recipe.scene).resolve())
+
+    _validate_output_dir(
+        output_dir,
+        overwrite=args.overwrite,
+        protected_paths=protected_inputs,
+    )
 
     keep_trace = args.save_trace is not None
     trace_out_path: Path | None = None
+    trace_rel_inside_output: Path | None = None
     if keep_trace:
         trace_out_path = _validate_trace_out_path(
             Path(args.save_trace),
-            input_files=[suite_path, *recipe_sources.values()],
+            input_files=protected_inputs,
             output_dir=output_dir,
         )
+        if trace_out_path.is_relative_to(output_dir):
+            trace_rel_inside_output = trace_out_path.relative_to(output_dir)
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(
@@ -445,7 +495,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         report = make_report(merged_acc, recipes=recipes_by_id)
 
         if report.exhausted_samples > 0:
-            if trace_out_path is not None and not trace_out_path.is_relative_to(output_dir):
+            if trace_out_path is not None and trace_rel_inside_output is None:
                 write_diagnostic_trace(
                     traces,
                     trace_out_path,
@@ -485,15 +535,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
             suite_text=suite_text,
             recipe_texts=recipe_texts,
         )
+        if trace_rel_inside_output is not None:
+            write_diagnostic_trace(
+                traces,
+                staging_dir / trace_rel_inside_output,
+                scene_paths={sid: r.scene for sid, r in recipes_by_id.items()},
+                recipes=recipes_by_id,
+            )
         _publish_staging_dir(staging_dir, output_dir, overwrite=args.overwrite)
-    except Exception:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
-    else:
+    finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
 
-    if trace_out_path is not None:
+    if trace_out_path is not None and trace_rel_inside_output is None:
         write_diagnostic_trace(
             traces,
             trace_out_path,
@@ -517,8 +571,8 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
         return 2
 
     recipe_path = Path(args.recipe).resolve()
-    input_files = [recipe_path]
     recipe = load_recipe(recipe_path)
+    input_files = [recipe_path, Path(recipe.scene).resolve()]
     if args.suite:
         suite_path = Path(args.suite).resolve()
         input_files.append(suite_path)
@@ -675,7 +729,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_verify(args)
         if args.command == "view":
             return _cmd_view(args)
-    except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
+    except (FileNotFoundError, FileExistsError, ValueError, OSError, mw.FormatError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     raise NotImplementedError(f"Command '{args.command}' is not yet implemented.")
