@@ -24,9 +24,12 @@ from .config import (
     Recipe,
     SamplingBudgets,
     load_recipe,
+    load_recipe_with_text,
     load_suite,
+    load_suite_with_text,
 )
 from .generate import generate_one
+from .manifest import load_manifest_entries
 from .output import (
     Manifest,
     ManifestEntry,
@@ -107,7 +110,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dry.add_argument(
         "--tier",
         default=None,
-        help="Tier name (from --suite) or goal count override context.",
+        help=(
+            "Tier name from --suite; without --suite, only sets the tier label and "
+            "deterministic seed context (num_goals remains 4)."
+        ),
     )
     p_dry.add_argument(
         "--split",
@@ -200,8 +206,41 @@ def _init_worker_cache() -> None:
     _WORKER_SCENE_CACHE.clear()
 
 
+_ALLOWED_DATASET_TOP_LEVEL = frozenset(
+    {"manifest.yaml", "report.yaml", "problems", "provenance", "traces"}
+)
+_REQUIRED_DATASET_FILES = ("manifest.yaml", "report.yaml")
+_REQUIRED_DATASET_DIRS = ("problems", "provenance")
+
+
 def _is_recognized_dataset_dir(path: Path) -> bool:
-    return path.is_dir() and not path.is_symlink() and (path / "manifest.yaml").is_file()
+    """Return True iff ``path`` is a non-symlink directory matching the dataset layout."""
+    if not path.is_dir() or path.is_symlink():
+        return False
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return False
+    entry_names = {entry.name for entry in entries}
+    if not entry_names.issubset(_ALLOWED_DATASET_TOP_LEVEL):
+        return False
+    for name in _REQUIRED_DATASET_FILES:
+        file_path = path / name
+        if file_path.is_symlink() or not file_path.is_file():
+            return False
+    for name in _REQUIRED_DATASET_DIRS:
+        dir_path = path / name
+        if dir_path.is_symlink() or not dir_path.is_dir():
+            return False
+    traces_path = path / "traces"
+    if traces_path.exists() or traces_path.is_symlink():
+        if traces_path.is_symlink() or not traces_path.is_dir():
+            return False
+    try:
+        load_manifest_entries(path / "manifest.yaml")
+    except (FileNotFoundError, ValueError, OSError):
+        return False
+    return True
 
 
 def _validate_output_dir(
@@ -233,34 +272,57 @@ def _validate_output_dir(
     if not _is_recognized_dataset_dir(output_dir):
         raise ValueError(
             f"Refusing to overwrite non-dataset directory {output_dir} "
-            "(missing manifest.yaml)."
+            "(failed dataset layout or manifest validation)."
         )
 
 
 def _validate_trace_out_path(
-    trace_path: Path,
+    trace_path: str | Path,
     *,
     input_files: Sequence[Path],
     output_dir: Path | None = None,
 ) -> Path:
-    resolved_trace = trace_path.resolve()
+    """Validate and resolve a diagnostic trace output path for ``run`` and ``dry-run``."""
+    raw_str = str(trace_path)
+    if not raw_str or not raw_str.strip():
+        raise ValueError("Diagnostic trace path must not be empty.")
+    raw_path = Path(raw_str)
+    if raw_path.is_symlink():
+        raise ValueError(f"Diagnostic trace path must not be a symlink: {raw_path}")
+    if raw_path.exists() and raw_path.is_dir():
+        raise ValueError(f"Diagnostic trace path must not be an existing directory: {raw_path}")
+
+    resolved_trace = raw_path.resolve()
+    if resolved_trace.exists() and resolved_trace.is_dir():
+        raise ValueError(f"Diagnostic trace path must not be an existing directory: {raw_path}")
+    for ancestor in resolved_trace.parents:
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(
+                f"Diagnostic trace parent path is not a directory: {ancestor}"
+            )
+
     for src in input_files:
         if resolved_trace == src.resolve():
             raise ValueError(
-                f"Diagnostic trace path {trace_path} must not overwrite input file {src}."
+                f"Diagnostic trace path {raw_path} must not overwrite input file {src}."
             )
     if output_dir is not None:
         resolved_out = output_dir.resolve()
         if resolved_trace == resolved_out:
             raise ValueError(
-                f"Diagnostic trace path {trace_path} must not equal output directory {output_dir}."
+                f"Diagnostic trace path {raw_path} must not equal output directory {output_dir}."
+            )
+        if resolved_out.is_relative_to(resolved_trace):
+            raise ValueError(
+                f"Diagnostic trace path {raw_path} must not be an ancestor of "
+                f"output directory {output_dir}."
             )
         if resolved_trace.is_relative_to(resolved_out):
             traces_root = resolved_out / "traces"
-            if not resolved_trace.is_relative_to(traces_root):
+            if resolved_trace == traces_root or not resolved_trace.is_relative_to(traces_root):
                 raise ValueError(
-                    f"Diagnostic trace path {trace_path} inside output_dir must be placed "
-                    f"under {traces_root}."
+                    f"Diagnostic trace path {raw_path} inside output_dir must be placed "
+                    f"strictly under {traces_root}."
                 )
     return resolved_trace
 
@@ -361,7 +423,8 @@ def _publish_staging_dir(staging_dir: Path, output_dir: Path, *, overwrite: bool
         )
     if not is_empty and not _is_recognized_dataset_dir(output_dir):
         raise ValueError(
-            f"Refusing to overwrite non-dataset directory {output_dir} (missing manifest.yaml)."
+            f"Refusing to overwrite non-dataset directory {output_dir} "
+            "(failed dataset layout or manifest validation)."
         )
     backup_dir = Path(
         tempfile.mkdtemp(prefix=f".{output_dir.name}.backup_", dir=output_dir.parent)
@@ -393,17 +456,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise ValueError(f"Output directory must not be a symlink: {raw_output_dir}")
     output_dir = raw_output_dir.resolve()
 
-    # Freeze suite and recipe text snapshots up front before generation begins.
-    suite_text = suite_path.read_text(encoding="utf-8")
-    suite = load_suite(suite_path)
+    # Read and parse each YAML input once so provenance archives the exact parsed text.
+    suite, suite_text = load_suite_with_text(suite_path)
     recipes_by_id: dict[str, Recipe] = {}
     recipe_sources: dict[str, Path] = {}
     recipe_texts: dict[str, str] = {}
     protected_inputs: list[Path] = [suite_path]
     for recipe_path_str in suite.recipes:
         recipe_path = Path(recipe_path_str).resolve()
-        frozen_recipe_text = recipe_path.read_text(encoding="utf-8")
-        recipe = load_recipe(recipe_path)
+        recipe, frozen_recipe_text = load_recipe_with_text(recipe_path)
         if recipe.scene_id in recipes_by_id:
             print(f"Error: duplicate scene_id {recipe.scene_id!r} in suite.", file=sys.stderr)
             return 1
@@ -424,7 +485,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     trace_rel_inside_output: Path | None = None
     if keep_trace:
         trace_out_path = _validate_trace_out_path(
-            Path(args.save_trace),
+            args.save_trace,
             input_files=protected_inputs,
             output_dir=output_dir,
         )
@@ -543,18 +604,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 scene_paths={sid: r.scene for sid, r in recipes_by_id.items()},
                 recipes=recipes_by_id,
             )
+        elif trace_out_path is not None:
+            # Write external trace before publishing so a failed trace write never replaces
+            # an existing dataset; if dataset publish subsequently fails, the external trace
+            # remains as a diagnostic record.
+            write_diagnostic_trace(
+                traces,
+                trace_out_path,
+                scene_paths={sid: r.scene for sid, r in recipes_by_id.items()},
+                recipes=recipes_by_id,
+            )
         _publish_staging_dir(staging_dir, output_dir, overwrite=args.overwrite)
     finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
-
-    if trace_out_path is not None and trace_rel_inside_output is None:
-        write_diagnostic_trace(
-            traces,
-            trace_out_path,
-            scene_paths={sid: r.scene for sid, r in recipes_by_id.items()},
-            recipes=recipes_by_id,
-        )
 
     print(
         f"Generated {len(entries)} problems into {output_dir} "
@@ -601,8 +664,8 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
         num_goals = 4
 
     trace_out_path: Path | None = None
-    if args.trace_out:
-        trace_out_path = _validate_trace_out_path(Path(args.trace_out), input_files=input_files)
+    if args.trace_out is not None:
+        trace_out_path = _validate_trace_out_path(args.trace_out, input_files=input_files)
 
     rules = _build_problem_rules(rules_spec)
     scene_model = mw.SceneModel.load_file(recipe.scene)
@@ -632,8 +695,8 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
 
     report = make_report(merge(accumulators), recipes={recipe.scene_id: recipe})
     print(
-        f"dry-run {recipe.scene_id} (tier={tier_name}, split={args.split}, "
-        f"seed={master_seed}, n={report.total_samples}): "
+        f"dry-run {recipe.scene_id} (tier={tier_name}, num_goals={num_goals}, "
+        f"split={args.split}, seed={master_seed}, n={report.total_samples}): "
         f"accepted={report.accepted_samples}, exhausted={report.exhausted_samples}"
     )
     for row in report.arm_region_stats:
@@ -647,6 +710,8 @@ def _cmd_dry_run(args: argparse.Namespace) -> int:
             scene_paths={recipe.scene_id: recipe.scene},
             recipes={recipe.scene_id: recipe},
         )
+    if report.accepted_samples == 0:
+        return 1
     return 0
 
 
@@ -654,16 +719,36 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if not args.target:
         print("Error: `verify` requires a <target> path.", file=sys.stderr)
         return 2
+    # Input validation for CLI options before branching on directory vs file.
+    if args.workers < 1:
+        print(f"Error: --workers must be >= 1, got {args.workers!r}.", file=sys.stderr)
+        return 2
+    if args.dls_seeds < 1:
+        print(f"Error: --dls-seeds must be >= 1, got {args.dls_seeds!r}.", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.penetration_tol) or args.penetration_tol < 0.0:
+        print(
+            f"Error: --penetration-tol must be a finite number >= 0, got {args.penetration_tol!r}.",
+            file=sys.stderr,
+        )
+        return 2
+
     target = Path(args.target)
+    dataset_dir: Path | None = None
     if target.is_dir():
+        dataset_dir = target
+    elif target.is_file() and target.name == "manifest.yaml":
+        dataset_dir = target.parent
+
+    if dataset_dir is not None:
         res = verify_dataset(
-            target,
+            dataset_dir,
             fixed_penetration_tolerance_m=args.penetration_tol,
             dls_ik_seeds=args.dls_seeds,
             workers=args.workers,
         )
         print(
-            f"verify {target}: passed={res.passed_problems}, "
+            f"verify {dataset_dir}: passed={res.passed_problems}, "
             f"failed={res.failed_problems}, inconclusive={res.inconclusive_problems}, "
             f"total={res.total_problems}"
         )
@@ -733,7 +818,10 @@ def main(argv: Sequence[str] | None = None) -> int:
       未指定子命令时打印帮助并返回 ``0``。
 
     边界情况与失败方式：
-      - 缺少子命令必需目标参数时打印错误并返回非零退出码（不静默跳过）。
+      - 缺少子命令必需目标参数或传入非法参数（如 ``--workers < 1``、``--dls-seeds < 1``、
+        负 ``--penetration-tol``）时打印错误并返回退出码 ``2``（不静默跳过）。
+      - ``dry-run`` 全部样本耗尽（``accepted_samples == 0``）时在打印统计与写出轨迹后
+        返回退出码 ``1``；部分耗尽（``accepted_samples > 0``）仍返回 ``0``。
       - 底层校验或生成耗尽错误时打印明确诊断信息并返回非零退出码。
     """
     parser = build_parser()
