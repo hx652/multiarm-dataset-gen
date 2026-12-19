@@ -32,10 +32,10 @@ from typing import Any
 import multiarm_world as mw
 import numpy as np
 import trimesh
-import yaml
 from trimesh.visual import ColorVisuals, TextureVisuals
 
 from .config import Recipe, RegionSpec, load_recipe
+from .manifest import load_manifest_entries
 from .output import load_diagnostic_trace
 from .sampling import _quat_from_rpy
 from .trace import (
@@ -45,6 +45,16 @@ from .trace import (
     PlacedObstacleRecord,
     SampleTrace,
     WorldTrial,
+)
+
+_EMPTY_POINTS = np.empty((0, 3), dtype=np.float32)
+_EMPTY_POINTS.setflags(write=False)
+
+_FAILED_BUCKET_ORDER: tuple[GoalOutcomeBucket, ...] = (
+    GoalOutcomeBucket.IK_NO_SOLUTION,
+    GoalOutcomeBucket.STATIC_ENV_COLLISION,
+    GoalOutcomeBucket.SELF_COLLISION,
+    GoalOutcomeBucket.NEIGHBOR_BASE_COLLISION,
 )
 
 # Color palette (RGB uint8)
@@ -141,15 +151,29 @@ class RecipeViewData:
 
 @dataclass(frozen=True, slots=True)
 class RegionCloudView:
-    """Aggregated local-frame-mapped point cloud for one ``(scene_id, arm_id, region_id)``."""
+    """Aggregated local-frame-mapped point cloud for one ``(scene_id, arm_id, region_id)``.
+
+    职责：
+      以 ``points_by_bucket`` 作为单一数据源保存 5 类 ``GoalOutcomeBucket`` 点云。
+      ``passed_points_world`` 与 ``failed_points_world`` 为只读派生属性，便于兼容既有无头调用方。
+    """
 
     scene_id: str
     arm_id: str
     region_id: str
-    passed_points_world: np.ndarray  # shape (N, 3), float32
-    failed_points_world: np.ndarray  # shape (M, 3), float32
+    points_by_bucket: dict[GoalOutcomeBucket, np.ndarray]  # each shape (N, 3), float32
     bucket_counts: dict[str, int]
     top_colliding_objects: tuple[tuple[str, int], ...]
+
+    @property
+    def passed_points_world(self) -> np.ndarray:
+        """Return world-frame points belonging to ``GoalOutcomeBucket.PASSED``."""
+        return self.points_by_bucket.get(GoalOutcomeBucket.PASSED, _EMPTY_POINTS)
+
+    @property
+    def failed_points_world(self) -> np.ndarray:
+        """Return concatenated world-frame points for all non-passed buckets."""
+        return _concat_failed_buckets(self.points_by_bucket)
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +183,7 @@ class DiagnosticViewData:
     trace_path: Path
     bundle: DiagnosticBundle
     samples_by_id: dict[str, SampleTrace]
+    scene_models_by_scene: dict[str, mw.SceneModel]
     nominal_worlds: dict[str, mw.WorldModel]
     nominal_q_by_scene: dict[str, np.ndarray]
     recipes_by_scene: dict[str, Recipe]
@@ -167,7 +192,12 @@ class DiagnosticViewData:
 
 @dataclass(frozen=True, slots=True)
 class AttemptSnapshot:
-    """Restored physical world snapshot for one ``(sample_id, attempt_idx)``."""
+    """Restored physical world snapshot for one ``(sample_id, attempt_idx)``.
+
+    职责：
+      以 ``points_by_bucket`` 作为单一数据源保存该次尝试下 5 类 ``GoalOutcomeBucket`` 点云。
+      ``passed_points_world`` 与 ``failed_points_world`` 为只读派生属性。
+    """
 
     sample_id: str
     scene_id: str
@@ -175,9 +205,18 @@ class AttemptSnapshot:
     trial: WorldTrial
     world: mw.WorldModel
     q_all: np.ndarray
-    passed_points_world: np.ndarray  # shape (N, 3), float32
-    failed_points_world: np.ndarray  # shape (M, 3), float32
+    points_by_bucket: dict[GoalOutcomeBucket, np.ndarray]  # each shape (N, 3), float32
     bucket_counts: dict[str, int]
+
+    @property
+    def passed_points_world(self) -> np.ndarray:
+        """Return world-frame points belonging to ``GoalOutcomeBucket.PASSED``."""
+        return self.points_by_bucket.get(GoalOutcomeBucket.PASSED, _EMPTY_POINTS)
+
+    @property
+    def failed_points_world(self) -> np.ndarray:
+        """Return concatenated world-frame points for all non-passed buckets."""
+        return _concat_failed_buckets(self.points_by_bucket)
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,25 +393,36 @@ def _rgba_to_rgb_opacity(
     return rgb, opacity if opacity < 0.999 else None
 
 
-def _trials_to_point_arrays(
+def _concat_failed_buckets(points_by_bucket: dict[GoalOutcomeBucket, np.ndarray]) -> np.ndarray:
+    chunks = [
+        arr
+        for bucket in _FAILED_BUCKET_ORDER
+        if (arr := points_by_bucket.get(bucket)) is not None and len(arr) > 0
+    ]
+    if not chunks:
+        return _EMPTY_POINTS
+    if len(chunks) == 1:
+        return chunks[0]
+    return np.concatenate(chunks, axis=0)
+
+
+def _trials_to_bucket_points(
     trials: list[GoalTrial],
     points_world: list[np.ndarray],
-) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
-    passed: list[np.ndarray] = []
-    failed: list[np.ndarray] = []
+) -> tuple[dict[GoalOutcomeBucket, np.ndarray], dict[str, int]]:
+    grouped: dict[GoalOutcomeBucket, list[np.ndarray]] = {}
     counts = Counter(trial.bucket.value for trial in trials)
     for trial, pt in zip(trials, points_world, strict=True):
-        if trial.bucket == GoalOutcomeBucket.PASSED:
-            passed.append(pt)
+        grouped.setdefault(trial.bucket, []).append(pt)
+
+    points_by_bucket: dict[GoalOutcomeBucket, np.ndarray] = {}
+    for bucket in GoalOutcomeBucket:
+        pts = grouped.get(bucket)
+        if pts:
+            points_by_bucket[bucket] = np.asarray(pts, dtype=np.float32)
         else:
-            failed.append(pt)
-    passed_arr = (
-        np.asarray(passed, dtype=np.float32) if passed else np.empty((0, 3), dtype=np.float32)
-    )
-    failed_arr = (
-        np.asarray(failed, dtype=np.float32) if failed else np.empty((0, 3), dtype=np.float32)
-    )
-    return passed_arr, failed_arr, dict(sorted(counts.items()))
+            points_by_bucket[bucket] = _EMPTY_POINTS
+    return points_by_bucket, dict(sorted(counts.items()))
 
 
 def _load_trimesh_from_file(
@@ -500,40 +550,60 @@ def prepare_diagnostic_view(target: Path) -> DiagnosticViewData:
     """Validate and prepare headless data for ``ViewMode.DIAGNOSTIC``.
 
     职责：
-      加载 ``DiagnosticBundle`` JSON，并为 ``bundle.scene_paths`` 中的场景加载标称
-      ``WorldModel``，将所有 ``GoalTrial`` 按 ``region`` 局部坐标映射到标称底图构建
-      聚合点云与拒绝统计摘要。
+      加载 ``DiagnosticBundle`` JSON，严格校验并缓存所有关联场景的 ``SceneModel``、
+      标称 ``WorldModel`` 与配方，将所有 ``GoalTrial`` 按 ``region`` 局部坐标映射到
+      标称底图构建按 5 类 ``GoalOutcomeBucket`` 分桶的聚合点云与拒绝统计摘要。
+      绝不静默回退到 ``gt.world_xyz_m``。
 
     边界情况与失败方式：
-      - ``target`` 不存在抛出 ``FileNotFoundError``。
-      - JSON 非法或缺少必需字段抛出 ``ValueError``。
+      - ``target`` 不存在，或 ``bundle.traces`` / ``bundle.scene_paths`` 引用的场景文件缺失时
+        抛出 ``FileNotFoundError``。
+      - JSON 非法、缺少必需字段、缺少对应 ``Recipe``、缺失 ``region`` / ``parent`` 映射或
+        标称 ``initial_q`` 非法时抛出 ``ValueError``。
     """
     resolved = Path(target).resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"Diagnostic trace file not found: {resolved}")
     bundle = load_diagnostic_trace(resolved)
 
+    scene_models_by_scene: dict[str, mw.SceneModel] = {}
     nominal_worlds: dict[str, mw.WorldModel] = {}
     nominal_q_by_scene: dict[str, np.ndarray] = {}
     recipes_by_scene: dict[str, Recipe] = {}
 
     for scene_id, raw_recipe in sorted(bundle.recipes.items()):
-        recipe = Recipe.model_validate(raw_recipe)
-        recipes_by_scene[scene_id] = recipe
+        recipes_by_scene[scene_id] = Recipe.model_validate(raw_recipe)
 
-    for scene_id, scene_path in sorted(bundle.scene_paths.items()):
-        p = Path(scene_path)
-        if not p.is_file():
-            continue
-        scene_model = mw.SceneModel.load_file(p, mw.LoadOptions(load_visual=True))
-        world = scene_model.instantiate()
-        nominal_worlds[scene_id] = world
+    # Validate that every scene referenced by traces has both a scene path and a recipe.
+    referenced_scene_ids = sorted({trace.scene_id for trace in bundle.traces})
+    for scene_id in referenced_scene_ids:
+        if scene_id not in bundle.scene_paths:
+            raise FileNotFoundError(
+                f"No scene path recorded in diagnostic bundle for scene {scene_id!r}"
+            )
+        if scene_id not in recipes_by_scene:
+            raise ValueError(
+                f"Missing recipe in diagnostic bundle for scene {scene_id!r}"
+            )
+
+    all_scene_ids = sorted(set(bundle.scene_paths.keys()) | set(referenced_scene_ids))
+    for scene_id in all_scene_ids:
+        scene_path = Path(bundle.scene_paths[scene_id])
+        if not scene_path.is_file():
+            raise FileNotFoundError(
+                f"Scene file not found for scene {scene_id!r}: {scene_path}"
+            )
         recipe = recipes_by_scene.get(scene_id)
-        if recipe is not None:
-            q_all, _ = _resolve_nominal_q(world, recipe)
-            nominal_q_by_scene[scene_id] = q_all
-        else:
-            nominal_q_by_scene[scene_id] = np.zeros(world.total_dof, dtype=np.float64)
+        if recipe is None:
+            raise ValueError(
+                f"Missing recipe in diagnostic bundle for scene {scene_id!r}"
+            )
+        scene_model = mw.SceneModel.load_file(scene_path, mw.LoadOptions(load_visual=True))
+        world = scene_model.instantiate()
+        q_all, _ = _resolve_nominal_q(world, recipe)
+        scene_models_by_scene[scene_id] = scene_model
+        nominal_worlds[scene_id] = world
+        nominal_q_by_scene[scene_id] = q_all
 
     samples_by_id = {trace.sample_id: trace for trace in bundle.traces}
 
@@ -542,22 +612,20 @@ def prepare_diagnostic_view(target: Path) -> DiagnosticViewData:
     grouped_obj_hits: dict[tuple[str, str, str], Counter[str]] = {}
 
     for trace in bundle.traces:
-        world = nominal_worlds.get(trace.scene_id)
-        recipe = recipes_by_scene.get(trace.scene_id)
+        world = nominal_worlds[trace.scene_id]
+        recipe = recipes_by_scene[trace.scene_id]
         for wt in trace.world_trials:
             for gt in wt.goal_trials:
+                if gt.region_id not in recipe.regions:
+                    raise ValueError(
+                        f"Unknown region_id {gt.region_id!r} for scene {trace.scene_id!r} "
+                        f"in sample {trace.sample_id!r}"
+                    )
+                parent_id = recipe.regions[gt.region_id].parent
+                parent_pose = _resolve_parent_pose(world, parent_id)
+                pt_world = parent_pose.transform_point(gt.local_xyz_m)
                 key = (trace.scene_id, gt.arm_id, gt.region_id)
                 grouped_trials.setdefault(key, []).append(gt)
-                if (
-                    world is not None
-                    and recipe is not None
-                    and gt.region_id in recipe.regions
-                ):
-                    parent_id = recipe.regions[gt.region_id].parent
-                    parent_pose = _resolve_parent_pose(world, parent_id)
-                    pt_world = parent_pose.transform_point(gt.local_xyz_m)
-                else:
-                    pt_world = np.asarray(gt.world_xyz_m, dtype=np.float64)
                 grouped_points.setdefault(key, []).append(pt_world)
                 if (
                     gt.bucket == GoalOutcomeBucket.STATIC_ENV_COLLISION
@@ -568,7 +636,7 @@ def prepare_diagnostic_view(target: Path) -> DiagnosticViewData:
     region_clouds: list[RegionCloudView] = []
     for key in sorted(grouped_trials):
         scene_id, arm_id, region_id = key
-        passed_arr, failed_arr, bucket_counts = _trials_to_point_arrays(
+        points_by_bucket, bucket_counts = _trials_to_bucket_points(
             grouped_trials[key], grouped_points[key]
         )
         obj_counter = grouped_obj_hits.get(key, Counter())
@@ -580,8 +648,7 @@ def prepare_diagnostic_view(target: Path) -> DiagnosticViewData:
                 scene_id=scene_id,
                 arm_id=arm_id,
                 region_id=region_id,
-                passed_points_world=passed_arr,
-                failed_points_world=failed_arr,
+                points_by_bucket=points_by_bucket,
                 bucket_counts=bucket_counts,
                 top_colliding_objects=top_objs,
             )
@@ -591,6 +658,7 @@ def prepare_diagnostic_view(target: Path) -> DiagnosticViewData:
         trace_path=resolved,
         bundle=bundle,
         samples_by_id=samples_by_id,
+        scene_models_by_scene=scene_models_by_scene,
         nominal_worlds=nominal_worlds,
         nominal_q_by_scene=nominal_q_by_scene,
         recipes_by_scene=recipes_by_scene,
@@ -606,12 +674,13 @@ def build_attempt_snapshot(
     """Reconstruct the exact world snapshot for ``(sample_id, attempt_idx)``.
 
     职责：
-      按 ``WorldTrial`` 记录的 ``pose_overrides_objects``、``extra_obstacles`` 与
+      优先复用 ``data.scene_models_by_scene`` 中已缓存的 ``SceneModel``，按
+      ``WorldTrial`` 记录的 ``pose_overrides_objects``、``extra_obstacles`` 与
       ``initial_q`` 还原该次尝试的真实世界与碰撞现场，供 ``SAMPLE_ATTEMPT`` 图层渲染。
 
     边界情况与失败方式：
       - 未知 ``sample_id`` 或 ``attempt_idx`` 抛出 ``KeyError`` / ``ValueError``。
-      - 对应场景文件不存在抛出 ``FileNotFoundError``。
+      - 缓存缺失且对应场景文件不存在时抛出 ``FileNotFoundError``。
     """
     trace = data.samples_by_id.get(sample_id)
     if trace is None:
@@ -624,14 +693,17 @@ def build_attempt_snapshot(
     if trial is None:
         raise ValueError(f"Attempt {attempt_idx} not found for sample {sample_id!r}")
 
-    scene_path_str = data.bundle.scene_paths.get(trace.scene_id)
-    if scene_path_str is None:
-        raise FileNotFoundError(
-            f"No scene path recorded in diagnostic bundle for scene {trace.scene_id!r}"
-        )
-    scene_path = Path(scene_path_str)
-    if not scene_path.is_file():
-        raise FileNotFoundError(f"Scene file not found: {scene_path}")
+    scene_model = data.scene_models_by_scene.get(trace.scene_id)
+    if scene_model is None:
+        scene_path_str = data.bundle.scene_paths.get(trace.scene_id)
+        if scene_path_str is None:
+            raise FileNotFoundError(
+                f"No scene path recorded in diagnostic bundle for scene {trace.scene_id!r}"
+            )
+        scene_path = Path(scene_path_str)
+        if not scene_path.is_file():
+            raise FileNotFoundError(f"Scene file not found: {scene_path}")
+        scene_model = mw.SceneModel.load_file(scene_path, mw.LoadOptions(load_visual=True))
 
     overrides = mw.PoseOverrides(
         objects={
@@ -642,7 +714,6 @@ def build_attempt_snapshot(
     extra_specs = [
         _placed_obstacle_to_object_spec(obs) for obs in (trial.extra_obstacles or ())
     ]
-    scene_model = mw.SceneModel.load_file(scene_path, mw.LoadOptions(load_visual=True))
     world = scene_model.instantiate(pose_overrides=overrides, extra_obstacles=extra_specs)
 
     q_all = data.nominal_q_by_scene.get(
@@ -657,7 +728,7 @@ def build_attempt_snapshot(
 
     goal_trials = list(trial.goal_trials)
     points_world = [np.asarray(gt.world_xyz_m, dtype=np.float64) for gt in goal_trials]
-    passed_arr, failed_arr, bucket_counts = _trials_to_point_arrays(goal_trials, points_world)
+    points_by_bucket, bucket_counts = _trials_to_bucket_points(goal_trials, points_world)
 
     return AttemptSnapshot(
         sample_id=sample_id,
@@ -666,8 +737,7 @@ def build_attempt_snapshot(
         trial=trial,
         world=world,
         q_all=q_all,
-        passed_points_world=passed_arr,
-        failed_points_world=failed_arr,
+        points_by_bucket=points_by_bucket,
         bucket_counts=bucket_counts,
     )
 
@@ -711,41 +781,38 @@ def prepare_sample_view(target: Path) -> SampleViewData:
 
 
 def _load_sample_view_from_manifest(manifest_path: Path) -> SampleViewData:
-    raw_text = manifest_path.read_text(encoding="utf-8")
-    try:
-        raw = yaml.safe_load(raw_text)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"Invalid YAML in {manifest_path}: {exc}") from exc
-    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
-        raise ValueError(f"Manifest {manifest_path} must be a mapping with an 'entries' list")
-
-    base_dir = manifest_path.parent
+    manifest_entries = load_manifest_entries(manifest_path)
     entries: list[SampleEntryRef] = []
-    for idx, item in enumerate(raw["entries"]):
-        if not isinstance(item, dict) or "problem" not in item:
-            raise ValueError(f"Invalid entry at index {idx} in {manifest_path}")
-        prob_path = Path(str(item["problem"]))
-        if not prob_path.is_absolute():
-            prob_path = (base_dir / prob_path).resolve()
+    for item in manifest_entries:
+        prob_path = item.problem_path.resolve()
         if not prob_path.is_file():
-            raise FileNotFoundError(f"Problem file referenced by manifest not found: {prob_path}")
+            raise FileNotFoundError(
+                f"Problem file referenced by manifest not found: {prob_path}"
+            )
         entries.append(
             SampleEntryRef(
-                sample_id=str(item.get("sample_id", prob_path.stem)),
+                sample_id=item.sample_id,
                 problem_path=prob_path,
-                scene_id=str(item.get("scene_id", "")),
-                tier=str(item.get("tier", "")),
-                split=str(item.get("split", "")),
+                scene_id=item.scene_id,
+                tier=item.tier,
+                split=item.split,
             )
         )
-    if not entries:
-        raise ValueError(f"Manifest {manifest_path} contains no sample entries")
     return SampleViewData(target_path=manifest_path, entries=tuple(entries))
 
 
 def load_sample_snapshot(entry: SampleEntryRef) -> SampleSnapshot:
-    """Load one ``Problem``, instantiate its ``WorldModel``, and resolve all goal poses."""
+    """Load one ``Problem``, instantiate its ``WorldModel``, and resolve all goal poses.
+
+    边界情况与失败方式：
+      - 当 ``problem.sample_id`` 与索引项 ``entry.sample_id`` 不一致时抛出 ``ValueError``。
+    """
     problem = mw.load_problem(entry.problem_path)
+    if problem.sample_id != entry.sample_id:
+        raise ValueError(
+            f"Sample ID mismatch for {entry.problem_path}: "
+            f"manifest expected {entry.sample_id!r}, problem has {problem.sample_id!r}"
+        )
     world = mw.WorldModel.from_problem(problem, mw.LoadOptions(load_visual=True))
     initial_q_all = np.zeros(world.total_dof, dtype=np.float64)
     goal_poses_world: dict[str, tuple[mw.Pose, ...]] = {}
@@ -822,9 +889,17 @@ def solve_goal_ik(
 
     if free:
         best = min(free, key=_dist)
-        return best, f"Solved ({len(free)}/{len(candidates)} collision-free)"
+        return (
+            best,
+            f"IK solved · {len(free)}/{len(candidates)} candidates passed single-arm static "
+            "checks (inter-arm collisions not checked)",
+        )
     best = min(colliding, key=_dist)
-    return best, f"Solved (0/{len(candidates)} collision-free — colliding pose shown)"
+    return (
+        best,
+        f"IK solved · 0/{len(candidates)} candidates passed single-arm static checks "
+        "— colliding pose shown (inter-arm collisions not checked)",
+    )
 
 
 # ---------------------------------------------------------------------------
