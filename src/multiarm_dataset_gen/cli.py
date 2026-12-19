@@ -38,6 +38,7 @@ from .sampling import draw_plan
 from .score import ScoreAccumulator, make_report, merge, score
 from .trace import GoalOutcomeBucket, SampleTrace
 from .verify import VerifyStatus, verify_dataset, verify_problem
+from .view import DiagnosticLayer, ViewConfig, ViewMode, serve_view
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -634,6 +635,21 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0 if single.status == VerifyStatus.PASSED else 1
 
 
+def _cmd_view(args: argparse.Namespace) -> int:
+    if not args.target:
+        print("Error: `view` requires a <target> path.", file=sys.stderr)
+        return 2
+    config = ViewConfig(
+        mode=ViewMode(args.mode),
+        target=Path(args.target),
+        host=args.host,
+        port=args.port,
+        diagnostic_layer=DiagnosticLayer(args.layer),
+    )
+    serve_view(config)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI main entry point.
 
@@ -657,6 +673,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_dry_run(args)
         if args.command == "verify":
             return _cmd_verify(args)
+        if args.command == "view":
+            return _cmd_view(args)
     except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
