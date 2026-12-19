@@ -15,12 +15,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
 
 import multiarm_world as mw
 import numpy as np
-import yaml
 from numpy.typing import NDArray
+
+from .manifest import ManifestEntryRef, load_manifest_entries
 
 
 class VerifyStatus(StrEnum):
@@ -69,34 +69,6 @@ class DatasetVerificationResult:
     def valid(self) -> bool:
         """Return ``True`` iff every indexed problem strictly passed verification."""
         return self.failed_problems == 0 and self.inconclusive_problems == 0
-
-
-class _StrictSafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader that rejects duplicate mapping keys and unhashable keys."""
-
-
-def _construct_strict_mapping(
-    loader: _StrictSafeLoader,
-    node: yaml.MappingNode,
-    deep: bool = False,
-) -> dict[Any, Any]:
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        try:
-            duplicate = key in mapping
-        except TypeError as exc:
-            raise ValueError(f"Unhashable YAML mapping key: {key!r}") from exc
-        if duplicate:
-            raise ValueError(f"Duplicate YAML mapping key: {key!r}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-
-_StrictSafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_strict_mapping,
-)
 
 
 def _validate_options(
@@ -270,7 +242,7 @@ def _check_deep_goal_reachability(
     return False
 
 
-def verify_problem(
+def _verify_problem_with_identity(
     problem_path: Path,
     *,
     fixed_penetration_tolerance_m: float = 1e-4,
@@ -278,39 +250,11 @@ def verify_problem(
     dls_ik_seeds: int = 16,
     ik_seed: int = 0,
     deep: bool = True,
-) -> ProblemVerificationResult:
-    """Independently verify a single ``Problem`` YAML file using ``multiarm-world``.
+) -> tuple[ProblemVerificationResult, str | None]:
+    """Run ``verify_problem`` checks and explicitly return the parsed ``sample_id``.
 
-    职责与检查项（不读取任何 ``Recipe``、``generate.py`` 或 ``report.yaml``）：
-      1. **格式与世界一致性**：调用 ``mw.load_problem(problem_path)``、
-         ``mw.WorldModel.from_problem(problem)`` 与 ``mw.validate_problem(world, problem)``。
-      2. **Stage A 静态防穿模**：调用
-         ``query.first_fixed_penetration(tolerance_m=fixed_penetration_tolerance_m)``，
-         确认底图物体、固定底座与 ``extra_obstacles`` 间无超过容差的穿透。
-      3. **联合初态合法性**：校验全臂 ``initial_q`` 满足 ``world.within_position_limits``，
-         并在 ``clearance_policy is None`` 时调用 ``query.first_world_proximity(q_all, 0.0)``，
-         提供 ``clearance_policy`` 时调用 ``query.first_world_proximity(q_all, compiled)``。
-      4. **已提供 ``ik_candidates`` 检查**：对每个目标中已给出的 ``ik_candidates``，
-         核验关节限位、FK 位姿残差（对照 ``problem.rules``）与单臂静态无碰
-         （不传 ``fixed_arms``）。
-      5. **深度可达性检查（默认 ``deep=True``；``deep=False`` 可跳过做快速结构校验）**：
-         对未提供 ``ik_candidates`` 的目标重新求解单臂静态可达性：
-         - 支持解析 IK 的臂调用 ``ik_analytic``，经 ``within_position_limits`` 与
-           ``check_single_arm_batch(arm, Q)``（不传 ``fixed_arms``）若无任何静态无碰解
-           则报 ``FAILED``。
-         - 非解析 IK 的臂用固定种子 ``ik_seed`` 在有效关节限位盒内采样 ``dls_ik_seeds``
-           个种子调用 ``ik_dls_batch``；在有限预算内未找到可行解时记录到 ``warnings`` 并
-           将结果标为 ``INCONCLUSIVE``（不误判为 ``FAILED``）。
-
-    输入要求：
-      - ``fixed_penetration_tolerance_m >= 0``、``dls_ik_seeds >= 1``、``ik_seed >= 0``。
-
-    边界情况与失败方式：
-      - 非法调用参数（如负容差、``dls_ik_seeds < 1``、无效 ``clearance_policy``）抛出
-        ``ValueError``。
-      - 被检文件缺失、格式错误、穿透、初态碰撞、候选 IK 违规或 ``deep=True`` 下解析 IK
-        无可行解时，**不抛出异常**，而是返回 ``status=VerifyStatus.FAILED``；仅数值 IK
-        未收敛时返回 ``status=VerifyStatus.INCONCLUSIVE``。
+    Returns ``(result, loaded_sample_id)`` where ``loaded_sample_id`` is ``None``
+    only when ``mw.load_problem`` failed before yielding a ``Problem`` instance.
     """
     # Input validation for caller-supplied options.
     _validate_options(
@@ -325,33 +269,43 @@ def verify_problem(
     try:
         problem = mw.load_problem(path)
     except (OSError, mw.FormatError, ValueError, RuntimeError) as exc:
-        return ProblemVerificationResult(
-            sample_id=sample_id,
-            problem_path=path,
-            status=VerifyStatus.FAILED,
-            errors=(f"Failed to load problem file: {exc}",),
+        return (
+            ProblemVerificationResult(
+                sample_id=sample_id,
+                problem_path=path,
+                status=VerifyStatus.FAILED,
+                errors=(f"Failed to load problem file: {exc}",),
+            ),
+            None,
         )
 
-    sample_id = problem.sample_id or sample_id
+    loaded_sample_id = problem.sample_id
+    sample_id = loaded_sample_id or sample_id
 
     try:
         world = mw.WorldModel.from_problem(problem)
     except (OSError, mw.FormatError, ValueError, KeyError, RuntimeError) as exc:
-        return ProblemVerificationResult(
-            sample_id=sample_id,
-            problem_path=path,
-            status=VerifyStatus.FAILED,
-            errors=(f"Failed to build WorldModel from problem: {exc}",),
+        return (
+            ProblemVerificationResult(
+                sample_id=sample_id,
+                problem_path=path,
+                status=VerifyStatus.FAILED,
+                errors=(f"Failed to build WorldModel from problem: {exc}",),
+            ),
+            loaded_sample_id,
         )
 
     try:
         mw.validate_problem(world, problem)
     except (mw.FormatError, ValueError, KeyError, RuntimeError) as exc:
-        return ProblemVerificationResult(
-            sample_id=sample_id,
-            problem_path=path,
-            status=VerifyStatus.FAILED,
-            errors=(f"Problem validation failed: {exc}",),
+        return (
+            ProblemVerificationResult(
+                sample_id=sample_id,
+                problem_path=path,
+                status=VerifyStatus.FAILED,
+                errors=(f"Problem validation failed: {exc}",),
+            ),
+            loaded_sample_id,
         )
 
     errors: list[str] = []
@@ -440,70 +394,69 @@ def verify_problem(
     else:
         status = VerifyStatus.PASSED
 
-    return ProblemVerificationResult(
-        sample_id=sample_id,
-        problem_path=path,
-        status=status,
-        errors=tuple(errors),
-        warnings=tuple(warnings),
+    return (
+        ProblemVerificationResult(
+            sample_id=sample_id,
+            problem_path=path,
+            status=status,
+            errors=tuple(errors),
+            warnings=tuple(warnings),
+        ),
+        loaded_sample_id,
     )
 
 
-def _load_manifest_entries(manifest_path: Path, dataset_root: Path) -> list[tuple[str, str]]:
-    try:
-        raw_text = manifest_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise
-    except OSError as exc:
-        raise ValueError(f"Failed to read manifest file '{manifest_path}': {exc}") from exc
+def verify_problem(
+    problem_path: Path,
+    *,
+    fixed_penetration_tolerance_m: float = 1e-4,
+    clearance_policy: mw.ClearancePolicy | None = None,
+    dls_ik_seeds: int = 16,
+    ik_seed: int = 0,
+    deep: bool = True,
+) -> ProblemVerificationResult:
+    """Independently verify a single ``Problem`` YAML file using ``multiarm-world``.
 
-    try:
-        data = yaml.load(raw_text, Loader=_StrictSafeLoader)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"Invalid YAML syntax in manifest '{manifest_path}': {exc}") from exc
+    职责与检查项（不读取任何 ``Recipe``、``generate.py`` 或 ``report.yaml``）：
+      1. **格式与世界一致性**：调用 ``mw.load_problem(problem_path)``、
+         ``mw.WorldModel.from_problem(problem)`` 与 ``mw.validate_problem(world, problem)``。
+      2. **Stage A 静态防穿模**：调用
+         ``query.first_fixed_penetration(tolerance_m=fixed_penetration_tolerance_m)``，
+         确认底图物体、固定底座与 ``extra_obstacles`` 间无超过容差的穿透。
+      3. **联合初态合法性**：校验全臂 ``initial_q`` 满足 ``world.within_position_limits``，
+         并在 ``clearance_policy is None`` 时调用 ``query.first_world_proximity(q_all, 0.0)``，
+         提供 ``clearance_policy`` 时调用 ``query.first_world_proximity(q_all, compiled)``。
+      4. **已提供 ``ik_candidates`` 检查**：对每个目标中已给出的 ``ik_candidates``，
+         核验关节限位、FK 位姿残差（对照 ``problem.rules``）与单臂静态无碰
+         （不传 ``fixed_arms``）。
+      5. **深度可达性检查（默认 ``deep=True``；``deep=False`` 可跳过做快速结构校验）**：
+         对未提供 ``ik_candidates`` 的目标重新求解单臂静态可达性：
+         - 支持解析 IK 的臂调用 ``ik_analytic``，经 ``within_position_limits`` 与
+           ``check_single_arm_batch(arm, Q)``（不传 ``fixed_arms``）若无任何静态无碰解
+           则报 ``FAILED``。
+         - 非解析 IK 的臂用固定种子 ``ik_seed`` 在有效关节限位盒内采样 ``dls_ik_seeds``
+           个种子调用 ``ik_dls_batch``；在有限预算内未找到可行解时记录到 ``warnings`` 并
+           将结果标为 ``INCONCLUSIVE``（不误判为 ``FAILED``）。
 
-    if not isinstance(data, dict):
-        raise ValueError(f"Manifest '{manifest_path}' must be a YAML mapping.")
+    输入要求：
+      - ``fixed_penetration_tolerance_m >= 0``、``dls_ik_seeds >= 1``、``ik_seed >= 0``。
 
-    version = data.get("manifest_version")
-    if version != "1.0":
-        raise ValueError(
-            f"Unsupported manifest_version {version!r} in '{manifest_path}' (expected '1.0')."
-        )
-
-    entries = data.get("entries")
-    if not isinstance(entries, list) or not entries:
-        raise ValueError(f"Manifest '{manifest_path}' must contain a non-empty list 'entries'.")
-
-    resolved_root = dataset_root.resolve()
-    seen_sample_ids: set[str] = set()
-    parsed: list[tuple[str, str]] = []
-    for idx, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            raise ValueError(f"Manifest entry #{idx} must be a mapping.")
-        sample_id = entry.get("sample_id")
-        rel_problem = entry.get("problem")
-        if not isinstance(sample_id, str) or not sample_id:
-            raise ValueError(f"Manifest entry #{idx} must have a non-empty string 'sample_id'.")
-        if sample_id in seen_sample_ids:
-            raise ValueError(f"Duplicate sample_id {sample_id!r} in manifest '{manifest_path}'.")
-        seen_sample_ids.add(sample_id)
-
-        if not isinstance(rel_problem, str) or not rel_problem:
-            raise ValueError(f"Manifest entry #{idx} must have a non-empty string 'problem'.")
-        rel_path = Path(rel_problem)
-        if rel_path.is_absolute() or ".." in rel_path.parts:
-            raise ValueError(
-                f"Manifest entry #{idx} problem path must be a relative path inside dataset "
-                f"directory, got {rel_problem!r}."
-            )
-        resolved_problem = (resolved_root / rel_path).resolve()
-        if not resolved_problem.is_relative_to(resolved_root):
-            raise ValueError(
-                f"Manifest entry #{idx} problem path escapes dataset directory: {rel_problem!r}."
-            )
-        parsed.append((sample_id, rel_problem))
-    return parsed
+    边界情况与失败方式：
+      - 非法调用参数（如负容差、``dls_ik_seeds < 1``、无效 ``clearance_policy``）抛出
+        ``ValueError``。
+      - 被检文件缺失、格式错误、穿透、初态碰撞、候选 IK 违规或 ``deep=True`` 下解析 IK
+        无可行解时，**不抛出异常**，而是返回 ``status=VerifyStatus.FAILED``；仅数值 IK
+        未收敛时返回 ``status=VerifyStatus.INCONCLUSIVE``。
+    """
+    result, _loaded_sample_id = _verify_problem_with_identity(
+        problem_path,
+        fixed_penetration_tolerance_m=fixed_penetration_tolerance_m,
+        clearance_policy=clearance_policy,
+        dls_ik_seeds=dls_ik_seeds,
+        ik_seed=ik_seed,
+        deep=deep,
+    )
+    return result
 
 
 def verify_dataset(
@@ -547,34 +500,32 @@ def verify_dataset(
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Manifest file not found: {manifest_path}")
 
-    entries = _load_manifest_entries(manifest_path, root)
+    entries = load_manifest_entries(manifest_path)
 
-    def _run_one(item: tuple[str, str]) -> ProblemVerificationResult:
-        entry_sample_id, rel_problem = item
-        problem_path = root / rel_problem
-        result = verify_problem(
-            problem_path,
+    def _run_one(entry: ManifestEntryRef) -> ProblemVerificationResult:
+        result, loaded_sample_id = _verify_problem_with_identity(
+            entry.problem_path,
             fixed_penetration_tolerance_m=fixed_penetration_tolerance_m,
             clearance_policy=clearance_policy,
             dls_ik_seeds=dls_ik_seeds,
             deep=deep,
         )
-        if result.status == VerifyStatus.FAILED and result.sample_id == problem_path.stem:
+        if loaded_sample_id is None:
             return ProblemVerificationResult(
-                sample_id=entry_sample_id,
-                problem_path=problem_path,
+                sample_id=entry.sample_id,
+                problem_path=entry.problem_path,
                 status=result.status,
                 errors=result.errors,
                 warnings=result.warnings,
             )
-        if result.sample_id != entry_sample_id:
+        if loaded_sample_id != entry.sample_id:
             mismatch_err = (
-                f"Manifest sample_id mismatch: manifest has '{entry_sample_id}', "
-                f"problem file has '{result.sample_id}'."
+                f"Manifest sample_id mismatch: manifest has '{entry.sample_id}', "
+                f"problem file has '{loaded_sample_id}'."
             )
             return ProblemVerificationResult(
-                sample_id=entry_sample_id,
-                problem_path=problem_path,
+                sample_id=entry.sample_id,
+                problem_path=entry.problem_path,
                 status=VerifyStatus.FAILED,
                 errors=(*result.errors, mismatch_err),
                 warnings=result.warnings,
