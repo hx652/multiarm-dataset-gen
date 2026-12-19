@@ -122,7 +122,7 @@ def load_manifest_entries(manifest_path: Path) -> tuple[ManifestEntryRef, ...]:
             raise ValueError(f"Manifest entry #{idx} must be a mapping.")
 
         sample_id = entry.get("sample_id")
-        if not isinstance(sample_id, str) or not sample_id:
+        if not isinstance(sample_id, str) or not sample_id.strip():
             raise ValueError(f"Manifest entry #{idx} must have a non-empty string 'sample_id'.")
         if sample_id in seen_sample_ids:
             raise ValueError(f"Duplicate sample_id {sample_id!r} in manifest '{path}'.")
