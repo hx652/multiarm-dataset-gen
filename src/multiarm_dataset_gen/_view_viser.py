@@ -247,7 +247,7 @@ def _format_bucket_markdown(
     total = sum(counts.values())
     if total == 0:
         return "_No goal proposals recorded._"
-    lines = [f"**Proposals:** {total}", "", "**Buckets (legend):**"]
+    lines = [f"**Proposals:** {total}", "", "---", "", "**Buckets (legend):**"]
     for bucket, color_name, _rgb in _BUCKET_STYLE:
         cnt = counts.get(bucket.value, 0)
         lines.append(f"- `{bucket.value}` ({color_name}): {cnt}")
@@ -256,8 +256,7 @@ def _format_bucket_markdown(
         if name not in known_keys:
             lines.append(f"- `{name}`: {cnt}")
     if top_objs:
-        lines.append("")
-        lines.append("**Top colliding objects:**")
+        lines.extend(["", "---", "", "**Top colliding objects:**"])
         for obj_id, cnt in top_objs:
             lines.append(f"- `{obj_id}`: {cnt}")
     return "\n".join(lines)
@@ -1048,7 +1047,9 @@ class DiagnosticClientSession:
                 )
 
             self._summary_md.content = (
-                f"**Aggregated:** `{cloud.scene_id}` / `{cloud.arm_id}` / `{cloud.region_id}`\n\n"
+                f"**Aggregated:**  \n"
+                f"`{cloud.scene_id}` / `{cloud.arm_id}` / `{cloud.region_id}`\n\n"
+                "---\n\n"
                 + _format_bucket_markdown(cloud.bucket_counts, cloud.top_colliding_objects)
             )
             self._warning_md.content = _format_warning_banner(warning_notes, geom_mode)
@@ -1120,8 +1121,11 @@ class DiagnosticClientSession:
             else f"REJECTED (`{snap.trial.rejection_reason}`)"
         )
         self._summary_md.content = (
-            f"**Sample:** `{snap.sample_id}` — Attempt `{snap.attempt_idx}`\n\n"
+            f"**Sample:**  \n"
+            f"`{snap.sample_id}`  \n"
+            f"**Attempt:** `{snap.attempt_idx}`  \n"
             f"**Status:** {status_text}\n\n"
+            "---\n\n"
             + _format_bucket_markdown(snap.bucket_counts)
         )
         self._warning_md.content = _format_warning_banner(warning_notes, geom_mode)
@@ -1402,7 +1406,8 @@ class SampleClientSession:
         self._sync_widgets_to_state()
 
         self._sample_info_md.content = (
-            f"**Sample:** `{snap.entry.sample_id}` ({idx + 1}/{len(self._data.entries)})  \n"
+            f"**Sample ({idx + 1}/{len(self._data.entries)}):**  \n"
+            f"`{snap.entry.sample_id}`  \n"
             f"**Scene:** `{snap.world.scene_id}`  \n"
             f"**Arms:** {len(arm_ids)}  \n"
             f"**Extra obstacles:** {len(snap.problem.extra_obstacles)}"
