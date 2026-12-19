@@ -6,5 +6,6 @@ RUN /opt/venv/bin/pip install --no-cache-dir \
         "pydantic>=2.7,<3" \
         pycollada \
         ruff \
+        scipy \
         trimesh \
         viser
