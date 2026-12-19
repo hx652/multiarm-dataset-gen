@@ -1,0 +1,4 @@
+# Minimal example recipe (for reference & tests only; real benchmark recipes live outside this repo).
+recipe_version: "1.0"
+scene_id: tabletop_divider_mesh
+scene: scenes/tabletop_divider_mesh/scene.yaml

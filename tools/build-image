@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Build the multiarm-dataset-gen:dev image on top of multiarm-world:dev.
+# Usage: tools/build-image [extra docker build args...]
+# Optional: PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+exec docker build \
+    --file "$repo_dir/docker/Dockerfile" \
+    --tag "multiarm-dataset-gen:dev" \
+    --build-arg "PIP_INDEX_URL=${PIP_INDEX_URL:-}" \
+    "$@" \
+    "$repo_dir"

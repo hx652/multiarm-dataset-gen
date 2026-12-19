@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Run a command in multiarm-dataset-gen:dev; without arguments, open a shell.
+# Usage: tools/dev [command...]
+# Optional env vars:
+#   MULTIARM_WORLD_DIR : path to multiarm-world repo (default: ../multiarm-world)
+#   DATA_DIR           : optional external datasets directory to mount at same path
+#   VISER_PORT         : optional host port to publish for Viser (e.g. 8080)
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+world_dir="${MULTIARM_WORLD_DIR:-$(cd -- "$repo_dir/../multiarm-world" && pwd -P)}"
+
+tty_args=(--interactive)
+if [[ -t 0 && -t 1 ]]; then
+    tty_args+=(--tty)
+fi
+
+extra_args=()
+if [[ -n "${DATA_DIR:-}" && -d "${DATA_DIR}" ]]; then
+    data_dir="$(cd -- "$DATA_DIR" && pwd -P)"
+    extra_args+=(--mount "type=bind,source=$data_dir,target=$data_dir")
+elif [[ -d "/home/fainic/data/auto-research/datasets" ]]; then
+    extra_args+=(--mount "type=bind,source=/home/fainic/data/auto-research/datasets,target=/home/fainic/data/auto-research/datasets")
+fi
+
+if [[ -n "${VISER_PORT:-}" ]]; then
+    extra_args+=(--publish "127.0.0.1:${VISER_PORT}:${VISER_PORT}")
+fi
+
+if [[ $# -eq 0 ]]; then
+    set -- bash
+fi
+
+exec docker run --rm --init "${tty_args[@]}" --pull=never \
+    --user "$(id -u):$(id -g)" \
+    --env HOME=/tmp \
+    --env "PYTHONPATH=$repo_dir/src:$world_dir/python" \
+    --mount "type=bind,source=$repo_dir,target=$repo_dir" \
+    --mount "type=bind,source=$world_dir,target=$world_dir,readonly" \
+    "${extra_args[@]}" \
+    --workdir "$repo_dir" \
+    multiarm-dataset-gen:dev \
+    "$@"

@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multiarm-dataset-gen"
+version = "0.1.0"
+description = "Unbiased benchmark dataset generator built on multiarm-world"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "pydantic>=2.7,<3",
+    "pyyaml",
+    "trimesh",
+    "viser",
+]
+
+[project.scripts]
+multiarm-dataset-gen = "multiarm_dataset_gen.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

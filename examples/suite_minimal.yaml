@@ -1,0 +1,5 @@
+# Minimal example suite (for reference & tests only; real benchmark suites live outside this repo).
+suite_version: "1.0"
+suite_name: example_v1
+robot_track: ur7e
+master_seed: 20261219

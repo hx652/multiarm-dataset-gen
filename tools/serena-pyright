@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# pyright-langserver for Serena: runs inside multiarm-dataset-gen:dev over stdio
+# so Python static analysis matches the container environment and multiarm-world stubs.
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+world_dir="${MULTIARM_WORLD_DIR:-$(cd -- "$repo_dir/../multiarm-world" && pwd -P)}"
+
+if [[ $# -eq 0 ]]; then
+    set -- --stdio
+fi
+
+exec docker run --rm --init --interactive --pull=never --network=none \
+    --user "$(id -u):$(id -g)" \
+    --env HOME=/tmp \
+    --mount "type=bind,source=$repo_dir,target=$repo_dir" \
+    --mount "type=bind,source=$world_dir,target=$world_dir,readonly" \
+    --workdir "$repo_dir" \
+    multiarm-dataset-gen:dev \
+    pyright-langserver "$@"

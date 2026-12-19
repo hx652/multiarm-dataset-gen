@@ -1,0 +1,4 @@
+# Ignore everything outside docker/ during image build.
+*
+!docker/
+!docker/Dockerfile

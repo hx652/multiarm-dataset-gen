@@ -1,0 +1,15 @@
+{
+  "include": [
+    "src",
+    "tests"
+  ],
+  "exclude": [
+    "**/__pycache__"
+  ],
+  "extraPaths": [
+    "src",
+    "../multiarm-world/python"
+  ],
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "standard"
+}
