@@ -5,8 +5,9 @@
     1. 发卷开始前统一检查 ``output_dir`` 与 ``overwrite``，拒绝误覆写已有非空目录；
     2. 单题正式 ``Problem`` 先写入临时文件并通过 ``multiarm_world.load_problem`` 回环校验，
        校验通过后才原子替换到正式路径（失败时清理临时文件）；
-    3. 全部题目成功后，再写出 ``provenance/`` 快照并最后发布 ``manifest.yaml`` 与
-       ``report.yaml``，不留半成品数据集。
+    3. 全部题目成功后，再写出 ``provenance/`` 原始输入归档（保留输入原文与构建元数据；
+       若原输入使用相对路径引用外部底图或资产，不保证归档副本可直接重放）并最后发布
+       ``manifest.yaml`` 与 ``report.yaml``，不留半成品数据集。
 """
 
 from __future__ import annotations
@@ -446,6 +447,8 @@ def write_dataset(
          ``provenance/suite.yaml``、``provenance/recipes/<scene_id>.yaml``、
          ``provenance/metadata.yaml``（若传入冻结文本快照则直接使用，避免运行期间源文件变动），
          最后原子发布 ``report.yaml`` 与 ``manifest.yaml``。
+         ``provenance/`` 的定位是**原始输入归档**（原样留存发卷时的输入文本与运行时元数据），
+         若原输入中使用了指向外部场景/资产的相对路径，不保证归档副本可脱离原目录直接重放。
 
     输入要求：
       - ``suite_source`` 与 ``recipe_sources`` 中的源文件路径均须存在可读

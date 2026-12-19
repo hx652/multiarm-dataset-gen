@@ -632,7 +632,7 @@ _StrictSafeLoader.add_constructor(
 )
 
 
-def _load_yaml_mapping(path: Path | str) -> tuple[Path, dict[str, Any]]:
+def _load_yaml_mapping_with_text(path: Path | str) -> tuple[Path, dict[str, Any], str]:
     resolved_path = Path(path).resolve()
     raw = resolved_path.read_text(encoding="utf-8")
     try:
@@ -643,7 +643,7 @@ def _load_yaml_mapping(path: Path | str) -> tuple[Path, dict[str, Any]]:
         raise ValueError(
             f"Top-level YAML value in {resolved_path} must be a mapping, got {type(data).__name__}"
         )
-    return resolved_path, data
+    return resolved_path, data, raw
 
 
 def _resolve_relative_path(raw_path: str, base_dir: Path) -> str:
@@ -651,6 +651,29 @@ def _resolve_relative_path(raw_path: str, base_dir: Path) -> str:
     if not candidate.is_absolute():
         candidate = base_dir / candidate
     return str(candidate.resolve())
+
+
+def load_recipe_with_text(path: Path | str) -> tuple[Recipe, str]:
+    """Load and validate a ``Recipe`` YAML file, returning ``(recipe, raw_text)``.
+
+    职责：
+      单次读取配方 YAML 原文，使用同一份文本完成重复键校验与 Pydantic 模型验证，
+      并将相对 ``scene`` 路径按配方文件所在目录解析为规范化绝对路径字符串；
+      同时返回未改动的原始文本，供调用方归档到 ``provenance/``，避免二次读取导致
+      “解析内容与归档快照不一致”。
+
+    输入要求：
+      - ``path`` 指向存在的 UTF-8 YAML 文件，顶层必须为映射（mapping）。
+
+    边界情况与失败方式：
+      - 文件不存在或不可读时抛出 ``FileNotFoundError`` / ``OSError``。
+      - YAML 语法错误、存在重复键或顶层非映射时抛出 ``ValueError``。
+      - 任何字段类型、取值范围或跨字段校验失败时抛出 ``pydantic.ValidationError``。
+    """
+    resolved_path, data, raw_text = _load_yaml_mapping_with_text(path)
+    recipe = Recipe.model_validate(data)
+    scene_abs = _resolve_relative_path(recipe.scene, resolved_path.parent)
+    return recipe.model_copy(update={"scene": scene_abs}), raw_text
 
 
 def load_recipe(path: Path | str) -> Recipe:
@@ -669,10 +692,33 @@ def load_recipe(path: Path | str) -> Recipe:
       - 任何字段类型、取值范围或跨字段校验失败（如非等权 ``avoid_consecutive_same``、
         不支持的障碍形状或非 ``bottom`` 锚点）时抛出 ``pydantic.ValidationError``。
     """
-    resolved_path, data = _load_yaml_mapping(path)
-    recipe = Recipe.model_validate(data)
-    scene_abs = _resolve_relative_path(recipe.scene, resolved_path.parent)
-    return recipe.model_copy(update={"scene": scene_abs})
+    recipe, _raw_text = load_recipe_with_text(path)
+    return recipe
+
+
+def load_suite_with_text(path: Path | str) -> tuple[Suite, str]:
+    """Load and validate a ``Suite`` YAML file, returning ``(suite, raw_text)``.
+
+    职责：
+      单次读取发卷清单 YAML 原文，使用同一份文本完成重复键校验与 Pydantic 模型验证，
+      并将 ``recipes`` 列表中的相对路径按清单文件所在目录解析为规范化绝对路径字符串；
+      同时返回未改动的原始文本，供调用方归档到 ``provenance/``，避免二次读取导致
+      “解析内容与归档快照不一致”。
+
+    输入要求：
+      - ``path`` 指向存在的 UTF-8 YAML 文件，顶层必须为映射（mapping）。
+
+    边界情况与失败方式：
+      - 文件不存在或不可读时抛出 ``FileNotFoundError`` / ``OSError``。
+      - YAML 语法错误、存在重复键或顶层非映射时抛出 ``ValueError``。
+      - 任何字段校验失败时抛出 ``pydantic.ValidationError``。
+    """
+    resolved_path, data, raw_text = _load_yaml_mapping_with_text(path)
+    suite = Suite.model_validate(data)
+    resolved_recipes = [
+        _resolve_relative_path(item, resolved_path.parent) for item in suite.recipes
+    ]
+    return suite.model_copy(update={"recipes": resolved_recipes}), raw_text
 
 
 def load_suite(path: Path | str) -> Suite:
@@ -691,9 +737,5 @@ def load_suite(path: Path | str) -> Suite:
       - 任何字段校验失败（如空 ``tiers`` / ``splits`` / ``recipes`` 或负 ``master_seed``）
         时抛出 ``pydantic.ValidationError``。
     """
-    resolved_path, data = _load_yaml_mapping(path)
-    suite = Suite.model_validate(data)
-    resolved_recipes = [
-        _resolve_relative_path(item, resolved_path.parent) for item in suite.recipes
-    ]
-    return suite.model_copy(update={"recipes": resolved_recipes})
+    suite, _raw_text = load_suite_with_text(path)
+    return suite
