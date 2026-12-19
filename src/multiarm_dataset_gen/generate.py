@@ -28,6 +28,9 @@ from .sampling import PlannedObstacle, SamplePlan, SubstreamKey, make_rng, sampl
 from .trace import (
     GoalOutcomeBucket,
     GoalTrial,
+    ObstacleRecord,
+    PlacedObstacleRecord,
+    PoseRecord,
     SampleOutcome,
     SampleTrace,
     WorldRejectionReason,
@@ -71,6 +74,33 @@ def _to_vec3(arr: np.ndarray) -> tuple[float, float, float]:
 
 def _to_quat4(arr: np.ndarray) -> tuple[float, float, float, float]:
     return (float(arr[0]), float(arr[1]), float(arr[2]), float(arr[3]))
+
+
+def _to_pose_record(pose: mw.Pose) -> PoseRecord:
+    return PoseRecord(xyz_m=_to_vec3(pose.xyz), quat_xyzw=_to_quat4(pose.quat_xyzw))
+
+
+def _serialize_overrides(overrides: dict[str, mw.Pose]) -> dict[str, PoseRecord]:
+    return {obj_id: _to_pose_record(pose) for obj_id, pose in overrides.items()}
+
+
+def _serialize_placed_obstacles(
+    placed_specs: list[tuple[PlannedObstacle, mw.ObjectSpec]],
+) -> tuple[PlacedObstacleRecord, ...]:
+    return tuple(
+        PlacedObstacleRecord(
+            obstacle_id=planned.obstacle_id,
+            shape=planned.shape,
+            dimensions_m=planned.dimensions_m,
+            pose=_to_pose_record(obj_spec.pose),
+            rgba=planned.rgba,
+        )
+        for planned, obj_spec in placed_specs
+    )
+
+
+def _serialize_initial_q(initial_q_by_arm: dict[str, np.ndarray]) -> dict[str, tuple[float, ...]]:
+    return {arm_id: tuple(float(v) for v in q) for arm_id, q in initial_q_by_arm.items()}
 
 
 def _build_clearance_policy(cfg: ClearanceConfig) -> mw.ClearancePolicy:
@@ -377,62 +407,63 @@ def generate_one(
     """Generate a single benchmark ``Problem`` and its full ``SampleTrace``.
 
     职责与四层采样行为约定：
+      各层 ``max_*_retries`` 均表示**含首次在内的最大总尝试次数**，首次即成功记 ``0``；
+      未执行到的阶段其重试计数与现场参数在 ``WorldTrial`` 中记为 ``None``。
       在最多 ``budgets.max_world_attempts`` 次世界尝试（``attempt_idx = 0, 1, ...``）
       内，保持 ``plan`` 锁死的障碍数量/尺寸与各臂区域序列完全不变，依次执行：
-        1. **世界微扰与障碍摆位（World attempt 层）**：
+        1. **世界微扰与障碍整批摆位（World attempt 层）**：
            - 按 ``attempt_idx`` 子流微扰 ``recipe.object_perturbations`` 中的底图物体
              （单层 ``parent`` 联动在生成器内展开为世界系 ``PoseOverrides.objects``）。
-           - 按随机打乱顺序为 ``plan.obstacles`` 中的每个障碍抽取支撑面摆位（``anchor: bottom``
-             自动沿 ``+Z`` 抬升 ``height / 2``），每次摆放后通过
-             ``query.check_fixed_penetration(tolerance_m=..., involving=...)``
-             （容差取 ``budgets.fixed_penetration_tolerance_m``）验防穿模
-             （允许接触支撑面，禁止超过容差的穿透）。
-           - 底图微扰穿模记 ``FIXED_PENETRATION``，障碍摆位超预算记
-             ``OBSTACLE_PLACEMENT_EXHAUSTED``，直接结束当前 attempt。
+           - 底图微扰穿模记 ``FIXED_PENETRATION``（``obstacle_placement_retries=None``、
+             ``initial_q_retries=None``），直接结束当前 attempt。
+           - 若存在 ``plan.obstacles``，按**整批重摆**策略重试最多
+             ``budgets.max_obstacle_placement_retries`` 批（保持锁死数量 ``k`` 与障碍尺寸不变）：
+             每批内随机打乱顺序并按 ``anchor: bottom``（沿 ``+Z`` 抬升 ``height / 2``）摆放，
+             每次经 ``query.check_fixed_penetration(tolerance_m=..., involving=...)``
+             校验防穿模；整批任一障碍失败则整批重摆。超预算记
+             ``OBSTACLE_PLACEMENT_EXHAUSTED``（``initial_q_retries=None``）。
         2. **完整世界联合初态验收（World attempt 层）**：
            - 在包含全部 ``extra_obstacles`` 的最终完整 ``WorldModel`` 上，按
              ``recipe.initial_q``（优先 ``by_arm``、回退 ``by_robot[robot_id]``）
              联合同时抽取全臂 ``initial_q``，校验 ``world.within_position_limits``
-             与 ``query.within_world_distance(q_all, compiled_clearance)``（由
-             ``recipe.initial_q.clearance`` 编译为 ``mw.ClearancePolicy``）。
+             与 ``query.within_world_distance(q_all, compiled_clearance)``
+             （含自碰、环境与臂间间距）。
            - 超出 ``budgets.max_initial_q_retries`` 记 ``INITIAL_Q_EXHAUSTED`` 并作废当前 attempt。
         3. **中立单站目标采样与 IK 验收（Goal retry + IK retry 层）**：
            - 逐臂逐站（锁死 ``plan.arm_region_sequences[arm_id][goal_idx]``）在最多
-             ``budgets.max_goal_retries`` 次提议内调用 ``sample_region_pose`` 生成局部 6D 目标。
-           - 仅检验**静态环境 + 邻臂固定底座无碰**（调用 ``query.check_single_arm_batch(arm, Q)``
-             且不传 ``fixed_arms``），绝不检验其他臂的 ``initial_q`` 或其他臂目标，保持对
-             规划器初规划假设完全中立。
+             ``budgets.max_goal_retries`` 次提议内调用 ``sample_region_pose`` 生成局部 6D 目标；
+             不同臂/站点使用独立子流（``goals:<arm_id>:<goal_idx>`` 与
+             ``ik_seeds:<arm_id>:<goal_idx>``），确保修改 ``dls_ik_seeds`` 不影响几何提议流。
+           - 仅检验**同臂自碰 + 静态环境 + 邻臂固定底座无碰**（调用
+             ``query.check_single_arm_batch(arm, Q)`` 且不传 ``fixed_arms``），绝不检验他臂
+             ``initial_q`` 或他臂目标。
            - 支持解析 IK 的臂（``arm_info.supports_analytic_ik``）调用
-             ``query.ik_analytic(arm, target_world, reference_q=initial_q)``；其余臂在全关节
-             有效限位盒（``arm_info.effective_active_joints``）内均匀随机采样
-             ``budgets.dls_ik_seeds`` 个种子（与几何流隔离）调用 ``query.ik_dls_batch``。
+             ``query.ik_analytic(arm, target_world, reference_q=initial_q)``（``reference_q``
+             为本臂 ``initial_q`` 切片）；其余臂在全有效关节限位盒内均匀采样
+             ``budgets.dls_ik_seeds`` 个种子调用 ``query.ik_dls_batch``。
            - 每次提议严格记录 1 条 ``GoalTrial``；若全部 IK 解均碰撞，调用
              ``query.first_single_arm_proximity(arm, q, threshold_m=0.0)`` 并结合
-             ``world.collision_geometry(idx)`` 归因到 ``SELF_COLLISION`` /
-             ``STATIC_ENV_COLLISION``（含 ``colliding_object_id``）/
-             ``NEIGHBOR_BASE_COLLISION``（含 ``colliding_neighbor_arm_id``）；多解全碰时
-             采用多数派投票归因（平票按自碰、静态环境、邻臂底座顺序确定）。
+             ``world.collision_geometry(idx)`` 做多数派 5 桶归因。
            - 任意一站耗尽 ``budgets.max_goal_retries`` 时记 ``GOAL_BUDGET_EXHAUSTED``
              并**整次 attempt 作废**，进入下一次 ``attempt_idx``。
         4. **入卷组装**：
-           - 全部臂全部站点通过后，构造合法 ``mw.Problem``（``ik_candidates`` 默认为空列表，
-             不固化生成器 IK 偏好），返回 ``(problem, trace)``，此时
-             ``trace.outcome == SampleOutcome.ACCEPTED`` 且
+           - 全部臂全部站点通过后，构造合法 ``mw.Problem``（``ik_candidates`` 默认为空列表），
+             返回 ``(problem, trace)``，此时 ``trace.outcome == SampleOutcome.ACCEPTED`` 且
              ``trace.accepted_attempt == attempt_idx``。
-           - 若耗尽全部 ``budgets.max_world_attempts``，返回 ``(None, trace)``，此时
-             ``trace.outcome == SampleOutcome.EXHAUSTED`` 且 ``trace.accepted_attempt is None``。
+           - 若耗尽全部 ``budgets.max_world_attempts``，返回 ``(None, trace)``。
 
     输入要求：
       - ``scene_model.scene_id == recipe.scene_id == plan.scene_id``。
       - ``scene_path`` 为指向底图 ``scene.yaml`` 的绝对路径。
       - ``recipe.arm_tasks`` 覆盖 ``scene_model`` 中的全部机械臂 ID，且每条臂在
         ``recipe.initial_q`` 中均可解析出与 DOF 匹配的 ``nominal_rad``。
+      - ``plan``（含手工构造的 ``SamplePlan``）引用的臂 ID 与 ``region_id`` 均须与
+        ``scene_model`` 和 ``recipe`` 一致。
       - ``recipe.object_perturbations``、``extra_obstacles.placement.parent`` 与
         ``regions[*].parent`` 引用的非 ``"world"`` 物体 ID 均存在于 ``scene_model.spec.objects``。
 
     边界情况与失败方式：
-      - 配方与 ``scene_model`` 不一致（未知臂 ID、未知物体 ID、缺失初态配置、DOF 不匹配、
-        ``scene_id`` 不匹配、``scene_path`` 非绝对路径）时立即抛出 ``ValueError``，不静默降级。
+      - 配方或 ``plan`` 与 ``scene_model`` 不一致时立即抛出 ``ValueError``，不静默降级。
       - 采样预算耗尽时**不抛出异常**，而是返回 ``(None, trace)``，由上层 ``run`` / ``dry-run``
         决定是否报错中止或继续诊断。
     """
@@ -448,6 +479,16 @@ def generate_one(
         position_tolerance_m=min(1e-4, rules.position_tolerance_m),
         orientation_tolerance_rad=min(1e-3, rules.orientation_tolerance_rad),
         enforce_joint_limits=True,
+    )
+    obstacle_records = tuple(
+        ObstacleRecord(
+            obstacle_id=obs.obstacle_id,
+            template_name=obs.template_name,
+            shape=obs.shape,
+            dimensions_m=obs.dimensions_m,
+            rgba=obs.rgba,
+        )
+        for obs in plan.obstacles
     )
 
     world_trials: list[WorldTrial] = []
@@ -468,6 +509,7 @@ def generate_one(
         overrides = _sample_object_overrides(
             nominal_poses, recipe.object_perturbations, perturb_rng
         )
+        override_records = _serialize_overrides(overrides)
         if overrides:
             perturbed_world = scene_model.instantiate(
                 pose_overrides=mw.PoseOverrides(objects=overrides)
@@ -483,14 +525,18 @@ def generate_one(
                         attempt_idx=attempt_idx,
                         succeeded=False,
                         rejection_reason=WorldRejectionReason.FIXED_PENETRATION,
+                        obstacle_placement_retries=None,
+                        initial_q_retries=None,
+                        pose_overrides_objects=override_records,
                     )
                 )
                 continue
 
-        # 1b. Extra obstacle placement on supporting surface (anchor: bottom)
+        # 1b. Extra obstacle whole-batch placement on supporting surface (anchor: bottom)
         obs_retries = 0
+        placed_pairs: list[tuple[PlannedObstacle, mw.ObjectSpec]] = []
         placed_objects: list[mw.ObjectSpec] = []
-        obs_failed = False
+        obs_ok = True
         if plan.obstacles:
             assert recipe.extra_obstacles.placement is not None
             placement = recipe.extra_obstacles.placement
@@ -510,12 +556,15 @@ def generate_one(
                 if placement.parent == "world"
                 else overrides.get(placement.parent, nominal_poses[placement.parent])
             )
-            order = [int(i) for i in place_rng.permutation(len(plan.obstacles))]
-            for obs_idx in order:
-                planned = plan.obstacles[obs_idx]
-                local_z = placement.surface_z_m + 0.5 * _obstacle_height(planned)
-                placed = False
-                for _ in range(budgets.max_obstacle_placement_retries):
+            obs_ok = False
+            for _batch_attempt in range(budgets.max_obstacle_placement_retries):
+                batch_pairs: list[tuple[PlannedObstacle, mw.ObjectSpec]] = []
+                batch_objects: list[mw.ObjectSpec] = []
+                order = [int(i) for i in place_rng.permutation(len(plan.obstacles))]
+                batch_ok = True
+                for obs_idx in order:
+                    planned = plan.obstacles[obs_idx]
+                    local_z = placement.surface_z_m + 0.5 * _obstacle_height(planned)
                     x = float(place_rng.uniform(*placement.x_range_m))
                     y = float(place_rng.uniform(*placement.y_range_m))
                     yaw_rad = math.radians(float(place_rng.uniform(*placement.yaw_deg_range)))
@@ -523,31 +572,38 @@ def generate_one(
                     candidate_obj = _make_obstacle_spec(planned, parent_pose @ local_pose)
                     cand_world = scene_model.instantiate(
                         pose_overrides=mw.PoseOverrides(objects=overrides),
-                        extra_obstacles=[*placed_objects, candidate_obj],
+                        extra_obstacles=[*batch_objects, candidate_obj],
                     )
                     cand_query = cand_world.create_query()
-                    if not cand_query.check_fixed_penetration(
+                    if cand_query.check_fixed_penetration(
                         budgets.fixed_penetration_tolerance_m,
                         involving=[mw.ObjectRef(planned.obstacle_id)],
                     ):
-                        placed_objects.append(candidate_obj)
-                        placed = True
+                        batch_ok = False
                         break
-                    obs_retries += 1
-                if not placed:
-                    obs_failed = True
+                    batch_pairs.append((planned, candidate_obj))
+                    batch_objects.append(candidate_obj)
+                if batch_ok:
+                    placed_pairs = batch_pairs
+                    placed_objects = batch_objects
+                    obs_ok = True
                     break
+                obs_retries += 1
 
-        if obs_failed:
+        if not obs_ok:
             world_trials.append(
                 WorldTrial(
                     attempt_idx=attempt_idx,
                     succeeded=False,
                     rejection_reason=WorldRejectionReason.OBSTACLE_PLACEMENT_EXHAUSTED,
                     obstacle_placement_retries=obs_retries,
+                    initial_q_retries=None,
+                    pose_overrides_objects=override_records,
                 )
             )
             continue
+
+        placed_obs_records = _serialize_placed_obstacles(placed_pairs)
 
         # 2. Final complete world + joint initial_q clearance check
         world = scene_model.instantiate(
@@ -596,34 +652,15 @@ def generate_one(
                     rejection_reason=WorldRejectionReason.INITIAL_Q_EXHAUSTED,
                     obstacle_placement_retries=obs_retries,
                     initial_q_retries=init_q_retries,
+                    pose_overrides_objects=override_records,
+                    extra_obstacles=placed_obs_records,
                 )
             )
             continue
 
-        # 3. Neutral single-station goal sampling + IK + 5-bucket attribution
-        goal_rng = make_rng(
-            SubstreamKey(
-                master_seed=master_seed,
-                scene_id=recipe.scene_id,
-                tier=plan.tier,
-                split=plan.split,
-                sample_idx=plan.sample_idx,
-                attempt_idx=attempt_idx,
-                substream="goals",
-            )
-        )
-        ik_rng = make_rng(
-            SubstreamKey(
-                master_seed=master_seed,
-                scene_id=recipe.scene_id,
-                tier=plan.tier,
-                split=plan.split,
-                sample_idx=plan.sample_idx,
-                attempt_idx=attempt_idx,
-                substream="ik_seeds",
-            )
-        )
+        initial_q_records = _serialize_initial_q(initial_q_by_arm)
 
+        # 3. Neutral single-station goal sampling + IK + 5-bucket attribution
         goal_trials: list[GoalTrial] = []
         arm_goals: dict[str, list[mw.Goal]] = {arm_id: [] for arm_id in scene_arm_ids}
         failed_arm_id: str | None = None
@@ -638,6 +675,29 @@ def generate_one(
                 region = recipe.regions[region_id]
                 parent_pose = (
                     mw.Pose() if region.parent == "world" else world.object_pose(region.parent)
+                )
+                # Isolated per-(arm_id, goal_idx) substreams keep geometry and IK independent.
+                goal_rng = make_rng(
+                    SubstreamKey(
+                        master_seed=master_seed,
+                        scene_id=recipe.scene_id,
+                        tier=plan.tier,
+                        split=plan.split,
+                        sample_idx=plan.sample_idx,
+                        attempt_idx=attempt_idx,
+                        substream=f"goals:{arm_id}:{goal_idx}",
+                    )
+                )
+                ik_rng = make_rng(
+                    SubstreamKey(
+                        master_seed=master_seed,
+                        scene_id=recipe.scene_id,
+                        tier=plan.tier,
+                        split=plan.split,
+                        sample_idx=plan.sample_idx,
+                        attempt_idx=attempt_idx,
+                        substream=f"ik_seeds:{arm_id}:{goal_idx}",
+                    )
                 )
                 station_passed = False
 
@@ -752,6 +812,9 @@ def generate_one(
                     initial_q_retries=init_q_retries,
                     failed_arm_id=failed_arm_id,
                     failed_goal_idx=failed_goal_idx,
+                    pose_overrides_objects=override_records,
+                    extra_obstacles=placed_obs_records,
+                    initial_q=initial_q_records,
                     goal_trials=tuple(goal_trials),
                 )
             )
@@ -765,6 +828,9 @@ def generate_one(
                 rejection_reason=None,
                 obstacle_placement_retries=obs_retries,
                 initial_q_retries=init_q_retries,
+                pose_overrides_objects=override_records,
+                extra_obstacles=placed_obs_records,
+                initial_q=initial_q_records,
                 goal_trials=tuple(goal_trials),
             )
         )
@@ -795,6 +861,8 @@ def generate_one(
             outcome=SampleOutcome.ACCEPTED,
             accepted_attempt=attempt_idx,
             world_trials=tuple(world_trials),
+            obstacles=obstacle_records,
+            alternating_start_phases=dict(plan.alternating_start_phases),
         )
         return problem, trace
 
@@ -809,5 +877,7 @@ def generate_one(
         outcome=SampleOutcome.EXHAUSTED,
         accepted_attempt=None,
         world_trials=tuple(world_trials),
+        obstacles=obstacle_records,
+        alternating_start_phases=dict(plan.alternating_start_phases),
     )
     return None, trace
