@@ -11,6 +11,7 @@ requires-python = ">=3.12"
 dependencies = [
     "numpy",
     "pydantic>=2.7,<3",
+    "pycollada",
     "pyyaml",
     "trimesh",
     "viser",
