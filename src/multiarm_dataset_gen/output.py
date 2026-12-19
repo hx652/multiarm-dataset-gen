@@ -122,6 +122,37 @@ def _require_key(mapping: Mapping[str, Any], key: str, context: str) -> Any:
     return mapping[key]
 
 
+def _require_str(value: Any, context: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{context} must be a string, got {type(value).__name__}")
+    return value
+
+
+def _require_optional_str(value: Any, context: str) -> str | None:
+    if value is None:
+        return None
+    return _require_str(value, context)
+
+
+def _validate_provenance_scene_id(scene_id: str) -> None:
+    if not isinstance(scene_id, str) or not scene_id.strip():
+        raise ValueError(
+            f"Invalid scene_id for provenance archive: {scene_id!r} (must be non-empty)"
+        )
+    if (
+        "/" in scene_id
+        or "\\" in scene_id
+        or "\x00" in scene_id
+        or scene_id in (".", "..")
+        or Path(scene_id).is_absolute()
+        or len(Path(scene_id).parts) != 1
+    ):
+        raise ValueError(
+            f"Invalid scene_id for provenance archive: {scene_id!r} "
+            "(must be a single safe filename component)"
+        )
+
+
 def _require_bool(value: Any, context: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{context} must be a boolean, got {type(value).__name__}")
@@ -202,33 +233,35 @@ def _parse_pose_record(data: Any, context: str) -> PoseRecord:
 
 def _parse_goal_trial(data: Any, context: str) -> GoalTrial:
     m = _require_mapping(data, context)
-    bucket_raw = _require_key(m, "bucket", context)
+    bucket_raw = _require_str(_require_key(m, "bucket", context), f"{context}.bucket")
     try:
         bucket = GoalOutcomeBucket(bucket_raw)
     except ValueError as exc:
         raise ValueError(f"Invalid GoalOutcomeBucket {bucket_raw!r} in {context}") from exc
     return GoalTrial(
-        attempt_idx=int(_require_key(m, "attempt_idx", context)),
-        arm_id=str(_require_key(m, "arm_id", context)),
-        goal_idx=int(_require_key(m, "goal_idx", context)),
-        retry_idx=int(_require_key(m, "retry_idx", context)),
-        region_id=str(_require_key(m, "region_id", context)),
+        attempt_idx=_require_int(_require_key(m, "attempt_idx", context), f"{context}.attempt_idx"),
+        arm_id=_require_str(_require_key(m, "arm_id", context), f"{context}.arm_id"),
+        goal_idx=_require_int(_require_key(m, "goal_idx", context), f"{context}.goal_idx"),
+        retry_idx=_require_int(_require_key(m, "retry_idx", context), f"{context}.retry_idx"),
+        region_id=_require_str(_require_key(m, "region_id", context), f"{context}.region_id"),
         local_xyz_m=_parse_vec3(_require_key(m, "local_xyz_m", context), f"{context}.local_xyz_m"),
         world_xyz_m=_parse_vec3(_require_key(m, "world_xyz_m", context), f"{context}.world_xyz_m"),
         world_quat_xyzw=_parse_quat4(
             _require_key(m, "world_quat_xyzw", context), f"{context}.world_quat_xyzw"
         ),
         bucket=bucket,
-        colliding_object_id=(
-            None if m.get("colliding_object_id") is None else str(m["colliding_object_id"])
+        colliding_object_id=_require_optional_str(
+            m.get("colliding_object_id"), f"{context}.colliding_object_id"
         ),
-        colliding_neighbor_arm_id=(
-            None
-            if m.get("colliding_neighbor_arm_id") is None
-            else str(m["colliding_neighbor_arm_id"])
+        colliding_neighbor_arm_id=_require_optional_str(
+            m.get("colliding_neighbor_arm_id"), f"{context}.colliding_neighbor_arm_id"
         ),
-        ik_solution_count=int(m.get("ik_solution_count", 0)),
-        feasible_ik_count=int(m.get("feasible_ik_count", 0)),
+        ik_solution_count=_require_int(
+            m.get("ik_solution_count", 0), f"{context}.ik_solution_count"
+        ),
+        feasible_ik_count=_require_int(
+            m.get("feasible_ik_count", 0), f"{context}.feasible_ik_count"
+        ),
     )
 
 
@@ -238,8 +271,10 @@ def _parse_obstacle_record(data: Any, context: str) -> ObstacleRecord:
     if shape not in ("box", "cylinder"):
         raise ValueError(f"Invalid obstacle shape {shape!r} in {context}")
     return ObstacleRecord(
-        obstacle_id=str(_require_key(m, "obstacle_id", context)),
-        template_name=str(_require_key(m, "template_name", context)),
+        obstacle_id=_require_str(_require_key(m, "obstacle_id", context), f"{context}.obstacle_id"),
+        template_name=_require_str(
+            _require_key(m, "template_name", context), f"{context}.template_name"
+        ),
         shape=shape,
         dimensions_m=_parse_positive_dims(
             _require_key(m, "dimensions_m", context), shape, f"{context}.dimensions_m"
@@ -254,7 +289,7 @@ def _parse_placed_obstacle_record(data: Any, context: str) -> PlacedObstacleReco
     if shape not in ("box", "cylinder"):
         raise ValueError(f"Invalid obstacle shape {shape!r} in {context}")
     return PlacedObstacleRecord(
-        obstacle_id=str(_require_key(m, "obstacle_id", context)),
+        obstacle_id=_require_str(_require_key(m, "obstacle_id", context), f"{context}.obstacle_id"),
         shape=shape,
         dimensions_m=_parse_positive_dims(
             _require_key(m, "dimensions_m", context), shape, f"{context}.dimensions_m"
@@ -303,7 +338,10 @@ def _parse_world_trial(data: Any, context: str) -> WorldTrial:
         for arm_id, q_list in iq_map.items():
             if not isinstance(q_list, list):
                 raise ValueError(f"{context}.initial_q[{arm_id!r}] must be a list")
-            init_q[str(arm_id)] = tuple(float(v) for v in q_list)
+            init_q[_require_str(arm_id, f"{context}.initial_q key")] = tuple(
+                _require_float(v, f"{context}.initial_q[{arm_id!r}][{idx}]")
+                for idx, v in enumerate(q_list)
+            )
 
     goal_trials_raw = m.get("goal_trials", [])
     if not isinstance(goal_trials_raw, list):
@@ -325,7 +363,7 @@ def _parse_world_trial(data: Any, context: str) -> WorldTrial:
             if m.get("initial_q_retries") is None
             else _require_int(m["initial_q_retries"], f"{context}.initial_q_retries")
         ),
-        failed_arm_id=None if m.get("failed_arm_id") is None else str(m["failed_arm_id"]),
+        failed_arm_id=_require_optional_str(m.get("failed_arm_id"), f"{context}.failed_arm_id"),
         failed_goal_idx=(
             None
             if m.get("failed_goal_idx") is None
@@ -343,7 +381,7 @@ def _parse_world_trial(data: Any, context: str) -> WorldTrial:
 
 def _parse_sample_trace(data: Any, context: str) -> SampleTrace:
     m = _require_mapping(data, context)
-    outcome_raw = _require_key(m, "outcome", context)
+    outcome_raw = _require_str(_require_key(m, "outcome", context), f"{context}.outcome")
     try:
         outcome = SampleOutcome(outcome_raw)
     except ValueError as exc:
@@ -356,7 +394,10 @@ def _parse_sample_trace(data: Any, context: str) -> SampleTrace:
     for arm_id, seq_list in seqs_raw.items():
         if not isinstance(seq_list, list):
             raise ValueError(f"{context}.arm_region_sequences[{arm_id!r}] must be a list")
-        arm_region_sequences[str(arm_id)] = tuple(str(r) for r in seq_list)
+        arm_region_sequences[_require_str(arm_id, f"{context}.arm_region_sequences key")] = tuple(
+            _require_str(r, f"{context}.arm_region_sequences[{arm_id!r}][{idx}]")
+            for idx, r in enumerate(seq_list)
+        )
 
     wt_raw = _require_key(m, "world_trials", context)
     if not isinstance(wt_raw, list):
@@ -371,16 +412,20 @@ def _parse_sample_trace(data: Any, context: str) -> SampleTrace:
     )
 
     return SampleTrace(
-        sample_id=str(_require_key(m, "sample_id", context)),
-        scene_id=str(_require_key(m, "scene_id", context)),
-        tier=str(_require_key(m, "tier", context)),
-        split=str(_require_key(m, "split", context)),
-        sample_idx=int(_require_key(m, "sample_idx", context)),
-        obstacle_count=int(_require_key(m, "obstacle_count", context)),
+        sample_id=_require_str(_require_key(m, "sample_id", context), f"{context}.sample_id"),
+        scene_id=_require_str(_require_key(m, "scene_id", context), f"{context}.scene_id"),
+        tier=_require_str(_require_key(m, "tier", context), f"{context}.tier"),
+        split=_require_str(_require_key(m, "split", context), f"{context}.split"),
+        sample_idx=_require_int(_require_key(m, "sample_idx", context), f"{context}.sample_idx"),
+        obstacle_count=_require_int(
+            _require_key(m, "obstacle_count", context), f"{context}.obstacle_count"
+        ),
         arm_region_sequences=arm_region_sequences,
         outcome=outcome,
         accepted_attempt=(
-            None if m.get("accepted_attempt") is None else int(m["accepted_attempt"])
+            None
+            if m.get("accepted_attempt") is None
+            else _require_int(m["accepted_attempt"], f"{context}.accepted_attempt")
         ),
         world_trials=tuple(
             _parse_world_trial(item, f"{context}.world_trials[{i}]")
@@ -390,7 +435,12 @@ def _parse_sample_trace(data: Any, context: str) -> SampleTrace:
             _parse_obstacle_record(item, f"{context}.obstacles[{i}]")
             for i, item in enumerate(obs_raw)
         ),
-        alternating_start_phases={str(k): int(v) for k, v in phases_raw.items()},
+        alternating_start_phases={
+            _require_str(k, f"{context}.alternating_start_phases key"): _require_int(
+                v, f"{context}.alternating_start_phases[{k!r}]"
+            )
+            for k, v in phases_raw.items()
+        },
     )
 
 
@@ -458,10 +508,12 @@ def write_dataset(
     边界情况与失败方式：
       - 若 ``output_dir`` 已存在且非空，同时 ``overwrite=False``，抛出 ``FileExistsError``。
       - 若任一源配方文件不存在且未提供冻结文本，抛出 ``FileNotFoundError``。
-      - 若存在重复 ``sample_id``，抛出 ``ValueError``。
+      - 若存在重复 ``sample_id`` 或 ``recipe_sources``/``recipe_texts`` 的键不是合法的
+        单一安全文件名组件，抛出 ``ValueError``。
     """
     output_dir = Path(output_dir)
     suite_source = Path(suite_source)
+    recipes_dir = (output_dir / "provenance" / "recipes").resolve()
 
     # Input validation before touching output_dir
     if output_dir.exists() and any(output_dir.iterdir()) and not overwrite:
@@ -471,7 +523,16 @@ def write_dataset(
         )
     if suite_text is None and not suite_source.is_file():
         raise FileNotFoundError(f"Suite source file not found: {suite_source}")
+    if recipe_texts is not None:
+        for scene_id in recipe_texts:
+            _validate_provenance_scene_id(scene_id)
     for scene_id, src_path in recipe_sources.items():
+        _validate_provenance_scene_id(scene_id)
+        target_path = (recipes_dir / f"{scene_id}.yaml").resolve()
+        if target_path.parent != recipes_dir:
+            raise ValueError(
+                f"Provenance recipe path for scene_id {scene_id!r} escapes {recipes_dir}"
+            )
         has_frozen = recipe_texts is not None and scene_id in recipe_texts
         if not has_frozen and not Path(src_path).is_file():
             raise FileNotFoundError(
@@ -561,7 +622,9 @@ def load_diagnostic_trace(path: Path) -> DiagnosticBundle:
         raise ValueError(f"Invalid JSON in diagnostic trace {resolved}: {exc}") from exc
 
     root = _require_mapping(data, str(resolved))
-    format_version = str(_require_key(root, "format_version", "DiagnosticBundle"))
+    format_version = _require_str(
+        _require_key(root, "format_version", "DiagnosticBundle"), "DiagnosticBundle.format_version"
+    )
     if format_version != "1.0":
         raise ValueError(
             f"Unsupported DiagnosticBundle format_version {format_version!r} (expected '1.0')"
@@ -580,11 +643,16 @@ def load_diagnostic_trace(path: Path) -> DiagnosticBundle:
     for k, v in recipes_raw.items():
         if not isinstance(v, dict):
             raise ValueError(f"DiagnosticBundle.recipes[{k!r}] must be an object")
-        recipes[str(k)] = dict(v)
+        recipes[_require_str(k, "DiagnosticBundle.recipes key")] = dict(v)
 
     return DiagnosticBundle(
         format_version=format_version,
-        scene_paths={str(k): str(v) for k, v in scene_paths_raw.items()},
+        scene_paths={
+            _require_str(k, "DiagnosticBundle.scene_paths key"): _require_str(
+                v, f"DiagnosticBundle.scene_paths[{k!r}]"
+            )
+            for k, v in scene_paths_raw.items()
+        },
         recipes=recipes,
         traces=tuple(
             _parse_sample_trace(item, f"DiagnosticBundle.traces[{i}]")
