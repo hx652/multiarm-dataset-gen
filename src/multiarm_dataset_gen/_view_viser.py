@@ -11,8 +11,8 @@
     并在 ``@server.on_client_disconnect`` 中从服务端会话表移除。
   - 所有 UI 回调采用单向数据流：先计算/加载候选快照，成功后再提交状态并更新 UI；
     失败时保留上一次有效状态、将控件同步回有效值并在专用错误区展示错误信息。
-  - 所有程序化控件同步均受 ``_syncing`` 守卫与 ``event.client is None`` 检查保护，
-    避免重入回调与锁死。
+  - 所有程序化控件同步依赖 Viser 1.1.1 的 ``event.client is None`` 语义进行前置过滤，
+    真实浏览器事件统一经 ``self._lock`` 串行化处理，避免丢事件、重入回调与锁死。
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from __future__ import annotations
 import threading
 import time
 import warnings
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -109,6 +108,12 @@ class MeshAssetCache:
             stacklevel=2,
         )
 
+    def warning_for(self, mesh_path: Path) -> str | None:
+        """Return the cached missing/unreadable note for ``mesh_path``, if any."""
+        resolved = mesh_path.resolve(strict=False)
+        with self._lock:
+            return self._missing_notes.get(resolved)
+
     def warning_messages(self) -> tuple[str, ...]:
         """Return deduplicated human-readable messages for missing/skipped meshes."""
         with self._lock:
@@ -146,8 +151,11 @@ class MeshAssetCache:
         cache_key = (resolved, scale_key)
         with self._lock:
             cached = self._meshes.get(cache_key)
+            already_failed = resolved in self._missing_notes
         if cached is not None:
             return cached
+        if already_failed:
+            return None
 
         try:
             loaded = trimesh.load(str(resolved), force="mesh")
@@ -157,7 +165,7 @@ class MeshAssetCache:
                 f"missing optional loader ({exc}); install e.g. pycollada for .dae",
             )
             return None
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self.record_missing(mesh_path, str(exc))
             return None
 
@@ -255,9 +263,8 @@ def _format_bucket_markdown(
     return "\n".join(lines)
 
 
-def _format_warning_banner(asset_cache: MeshAssetCache, geom_mode: str) -> str:
-    """Format deduplicated missing-mesh warning banner for UI display."""
-    warnings_list = asset_cache.warning_messages()
+def _format_warning_banner(warnings_list: tuple[str, ...], geom_mode: str) -> str:
+    """Format per-render missing-mesh warning banner for UI display."""
     if not warnings_list:
         return ""
     mode_hint = (
@@ -320,12 +327,9 @@ def _apply_camera(
     client.camera.look_at = look_at
 
 
-def _guarded_event(
-    event: Any,
-    syncing: bool,
-) -> bool:
-    """Return True if a GUI event should be ignored (programmatic update or syncing)."""
-    return syncing or getattr(event, "client", None) is None
+def _guarded_event(event: Any) -> bool:
+    """Return True if a GUI event is programmatic (``event.client is None``)."""
+    return getattr(event, "client", None) is None
 
 
 # ---------------------------------------------------------------------------
@@ -333,15 +337,42 @@ def _guarded_event(
 # ---------------------------------------------------------------------------
 
 
-def _render_geometry_list(
-    client: Any,
-    root_name: str,
-    descriptors: tuple[mw.GeometryDescriptor, ...],
-    poses: list[mw.Pose],
+@dataclass(frozen=True, slots=True)
+class _PreparedGeometryItem:
+    kind: str  # "box" | "sphere" | "cylinder" | "mesh_simple" | "mesh_trimesh"
+    node_name: str
+    position: tuple[float, float, float]
+    wxyz: tuple[float, float, float, float]
+    rgb: tuple[int, int, int] = _DEFAULT_OBJ_RGB
+    opacity: float | None = None
+    dimensions: tuple[float, float, float] | None = None
+    radius: float | None = None
+    height: float | None = None
+    vertices: np.ndarray | None = None
+    faces: np.ndarray | None = None
+    mesh: trimesh.Trimesh | None = None
+
+
+def _prepare_world_render(
+    world: mw.WorldModel,
+    query: mw.WorldQuery,
+    q_all: np.ndarray,
+    geom_mode: str,
     asset_cache: MeshAssetCache,
-    *,
-    is_collision: bool,
-) -> None:
+    root_name: str = "/world",
+) -> tuple[list[_PreparedGeometryItem], tuple[str, ...]]:
+    """Resolve geometry descriptors, poses, and meshes before mutating the scene graph."""
+    is_collision = geom_mode == "collision"
+    if is_collision:
+        descriptors = world.collision_geometries()
+        poses = query.collision_poses(q_all)
+    else:
+        descriptors = world.visual_geometries()
+        poses = query.visual_poses(q_all)
+
+    items: list[_PreparedGeometryItem] = []
+    render_warnings: dict[Path, str] = {}
+
     for idx, (desc, pose) in enumerate(zip(descriptors, poses, strict=True)):
         pos, wxyz = _pose_to_viser(pose)
         node_name = f"{root_name}/{idx}_{desc.name}"
@@ -357,68 +388,157 @@ def _render_geometry_list(
 
         if isinstance(geom, mw.Box):
             dims = (float(geom.size[0]), float(geom.size[1]), float(geom.size[2]))
-            client.scene.add_box(
-                node_name,
-                color=rgb,
-                dimensions=dims,
-                opacity=opacity,
-                position=pos,
-                wxyz=wxyz,
+            items.append(
+                _PreparedGeometryItem(
+                    kind="box",
+                    node_name=node_name,
+                    position=pos,
+                    wxyz=wxyz,
+                    rgb=rgb,
+                    opacity=opacity,
+                    dimensions=dims,
+                )
             )
         elif isinstance(geom, mw.Sphere):
-            client.scene.add_icosphere(
-                node_name,
-                radius=float(geom.radius),
-                color=rgb,
-                opacity=opacity,
-                position=pos,
-                wxyz=wxyz,
+            items.append(
+                _PreparedGeometryItem(
+                    kind="sphere",
+                    node_name=node_name,
+                    position=pos,
+                    wxyz=wxyz,
+                    rgb=rgb,
+                    opacity=opacity,
+                    radius=float(geom.radius),
+                )
             )
         elif isinstance(geom, mw.Cylinder):
-            client.scene.add_cylinder(
-                node_name,
-                radius=float(geom.radius),
-                height=float(geom.length),
-                color=rgb,
-                opacity=opacity,
-                position=pos,
-                wxyz=wxyz,
+            items.append(
+                _PreparedGeometryItem(
+                    kind="cylinder",
+                    node_name=node_name,
+                    position=pos,
+                    wxyz=wxyz,
+                    rgb=rgb,
+                    opacity=opacity,
+                    radius=float(geom.radius),
+                    height=float(geom.length),
+                )
             )
         elif isinstance(geom, mw.Capsule):
             verts, faces = asset_cache.get_capsule_vf(float(geom.radius), float(geom.length))
-            client.scene.add_mesh_simple(
-                node_name,
-                vertices=verts,
-                faces=faces,
-                color=rgb,
-                opacity=opacity,
-                position=pos,
-                wxyz=wxyz,
+            items.append(
+                _PreparedGeometryItem(
+                    kind="mesh_simple",
+                    node_name=node_name,
+                    position=pos,
+                    wxyz=wxyz,
+                    rgb=rgb,
+                    opacity=opacity,
+                    vertices=verts,
+                    faces=faces,
+                )
             )
         elif isinstance(geom, mw.Mesh):
             mesh_path = Path(geom.file)
-            if is_collision:
-                vf = asset_cache.get_simple_mesh_copy(mesh_path, geom.scale)
-                if vf is not None:
-                    verts, faces = vf
-                    client.scene.add_mesh_simple(
-                        node_name,
-                        vertices=verts,
-                        faces=faces,
-                        color=rgb,
+            raw = asset_cache.load_raw_mesh(mesh_path, geom.scale)
+            if raw is None:
+                note = asset_cache.warning_for(mesh_path)
+                if note is not None:
+                    render_warnings[mesh_path.resolve(strict=False)] = note
+                continue
+            if is_collision or (
+                desc.rgba is not None
+                and opacity is not None
+                and not isinstance(raw.mesh.visual, TextureVisuals)
+            ):
+                items.append(
+                    _PreparedGeometryItem(
+                        kind="mesh_simple",
+                        node_name=node_name,
+                        position=pos,
+                        wxyz=wxyz,
+                        rgb=rgb,
                         opacity=opacity,
-                        position=pos,
-                        wxyz=wxyz,
+                        vertices=raw.vertices.copy(),
+                        faces=raw.faces.copy(),
                     )
+                )
             else:
-                mesh = asset_cache.get_colored_trimesh_copy(mesh_path, geom.scale, desc.rgba)
+                mesh = asset_cache.get_colored_trimesh_copy(
+                    mesh_path, geom.scale, desc.rgba
+                )
                 if mesh is not None:
-                    client.scene.add_mesh_trimesh(
-                        node_name,
-                        mesh=mesh,
-                        position=pos,
-                        wxyz=wxyz,
+                    items.append(
+                        _PreparedGeometryItem(
+                            kind="mesh_trimesh",
+                            node_name=node_name,
+                            position=pos,
+                            wxyz=wxyz,
+                            mesh=mesh,
+                        )
                     )
+
+    return items, tuple(render_warnings.values())
+
+
+def _apply_prepared_world(
+    client: Any,
+    items: list[_PreparedGeometryItem],
+    root_name: str = "/world",
+) -> None:
+    """Replace ``root_name`` in the scene graph with already-prepared geometry items."""
+    client.scene.remove_by_name(root_name)
+    for item in items:
+        if item.kind == "box":
+            assert item.dimensions is not None
+            client.scene.add_box(
+                item.node_name,
+                color=item.rgb,
+                dimensions=item.dimensions,
+                opacity=item.opacity,
+                position=item.position,
+                wxyz=item.wxyz,
+            )
+        elif item.kind == "sphere":
+            assert item.radius is not None
+            client.scene.add_icosphere(
+                item.node_name,
+                radius=item.radius,
+                color=item.rgb,
+                opacity=item.opacity,
+                position=item.position,
+                wxyz=item.wxyz,
+            )
+        elif item.kind == "cylinder":
+            assert item.radius is not None and item.height is not None
+            client.scene.add_cylinder(
+                item.node_name,
+                radius=item.radius,
+                height=item.height,
+                color=item.rgb,
+                opacity=item.opacity,
+                position=item.position,
+                wxyz=item.wxyz,
+            )
+        elif item.kind == "mesh_simple":
+            assert item.vertices is not None and item.faces is not None
+            client.scene.add_mesh_simple(
+                item.node_name,
+                vertices=item.vertices,
+                faces=item.faces,
+                color=item.rgb,
+                opacity=item.opacity,
+                position=item.position,
+                wxyz=item.wxyz,
+            )
+        elif item.kind == "mesh_trimesh":
+            assert item.mesh is not None
+            client.scene.add_mesh_trimesh(
+                item.node_name,
+                mesh=item.mesh,
+                position=item.position,
+                wxyz=item.wxyz,
+            )
 
 
 def _render_world(
@@ -429,21 +549,13 @@ def _render_world(
     geom_mode: str,
     asset_cache: MeshAssetCache,
     root_name: str = "/world",
-) -> None:
-    """Rebuild only ``root_name`` (``/world``) for the given ``geom_mode`` and joint state."""
-    client.scene.remove_by_name(root_name)
-    if geom_mode == "collision":
-        descriptors = world.collision_geometries()
-        poses = query.collision_poses(q_all)
-        _render_geometry_list(
-            client, root_name, descriptors, poses, asset_cache, is_collision=True
-        )
-    else:
-        descriptors = world.visual_geometries()
-        poses = query.visual_poses(q_all)
-        _render_geometry_list(
-            client, root_name, descriptors, poses, asset_cache, is_collision=False
-        )
+) -> tuple[str, ...]:
+    """Prepare and rebuild ``root_name`` (``/world``); return per-render warning notes."""
+    items, warning_notes = _prepare_world_render(
+        world, query, q_all, geom_mode, asset_cache, root_name=root_name
+    )
+    _apply_prepared_world(client, items, root_name=root_name)
+    return warning_notes
 
 
 def _render_regions(
@@ -597,7 +709,6 @@ class RecipeClientSession:
         self._asset_cache = asset_cache
         self._query = data.world.create_query()
         self._lock = threading.Lock()
-        self._syncing = False
         self.state = _RecipeSessionState()
         self._default_cam_pos, self._default_cam_look_at = _compute_recipe_camera(data)
 
@@ -643,35 +754,24 @@ class RecipeClientSession:
             self._render_world_unlocked()
             self._render_overlays_unlocked()
 
-    def _run_sync(self, fn: Callable[[], None]) -> None:
-        prev = self._syncing
-        self._syncing = True
-        try:
-            fn()
-        finally:
-            self._syncing = prev
-
     def _sync_widgets_to_state(self) -> None:
-        def _apply() -> None:
-            self._geom_dd.value = self.state.geom_mode
-            self._show_regions_cb.value = self.state.show_regions
-            self._show_labels_cb.value = self.state.show_labels
-            self._region_filter_dd.value = self.state.region_filter
-
-        self._run_sync(_apply)
+        self._geom_dd.value = self.state.geom_mode
+        self._show_regions_cb.value = self.state.show_regions
+        self._show_labels_cb.value = self.state.show_labels
+        self._region_filter_dd.value = self.state.region_filter
 
     def _render_world_unlocked(self) -> None:
+        items, warning_notes = _prepare_world_render(
+            self._data.world,
+            self._query,
+            self._data.nominal_q_all,
+            self.state.geom_mode,
+            self._asset_cache,
+        )
         with self._client.atomic():
-            _render_world(
-                self._client,
-                self._data.world,
-                self._query,
-                self._data.nominal_q_all,
-                self.state.geom_mode,
-                self._asset_cache,
-            )
+            _apply_prepared_world(self._client, items)
         self._warning_md.content = _format_warning_banner(
-            self._asset_cache, self.state.geom_mode
+            warning_notes, self.state.geom_mode
         )
 
     def _render_overlays_unlocked(self) -> None:
@@ -695,31 +795,38 @@ class RecipeClientSession:
             )
 
     def _on_geom_change(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             target_mode = str(self._geom_dd.value)
+            scene_touched = False
             try:
+                items, warning_notes = _prepare_world_render(
+                    self._data.world,
+                    self._query,
+                    self._data.nominal_q_all,
+                    target_mode,
+                    self._asset_cache,
+                )
+                scene_touched = True
                 with self._client.atomic():
-                    _render_world(
-                        self._client,
-                        self._data.world,
-                        self._query,
-                        self._data.nominal_q_all,
-                        target_mode,
-                        self._asset_cache,
-                    )
+                    _apply_prepared_world(self._client, items)
                 self.state.geom_mode = target_mode
                 self._warning_md.content = _format_warning_banner(
-                    self._asset_cache, self.state.geom_mode
+                    warning_notes, self.state.geom_mode
                 )
                 self._error_md.content = ""
             except Exception as exc:
+                if scene_touched:
+                    try:
+                        self._render_world_unlocked()
+                    except Exception:
+                        pass
                 self._sync_widgets_to_state()
                 self._error_md.content = f"**Error:** {exc}"
 
     def _on_overlay_change(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             try:
@@ -733,7 +840,7 @@ class RecipeClientSession:
                 self._error_md.content = f"**Error:** {exc}"
 
     def _on_reset_camera(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         try:
             _apply_camera(
@@ -770,7 +877,6 @@ class DiagnosticClientSession:
         self._data = data
         self._asset_cache = asset_cache
         self._lock = threading.Lock()
-        self._syncing = False
 
         self._sample_ids = list(data.samples_by_id.keys())
         self._sample_labels = [
@@ -854,14 +960,6 @@ class DiagnosticClientSession:
                 self.state.attempt_idx,
             )
 
-    def _run_sync(self, fn: Callable[[], None]) -> None:
-        prev = self._syncing
-        self._syncing = True
-        try:
-            fn()
-        finally:
-            self._syncing = prev
-
     def _attempt_options_for_sample(self, sample_idx: int) -> list[str]:
         if not self._sample_ids or not (0 <= sample_idx < len(self._sample_ids)):
             return ["(none)"]
@@ -870,27 +968,24 @@ class DiagnosticClientSession:
         return opts if opts else ["(none)"]
 
     def _sync_widgets_to_state(self) -> None:
-        def _apply() -> None:
-            is_agg = self.state.layer == DiagnosticLayer.REGION_AGGREGATED.value
-            self._layer_dd.value = self.state.layer
-            self._geom_dd.value = self.state.geom_mode
-            self._cloud_dd.visible = is_agg
-            self._sample_dd.visible = not is_agg
-            self._attempt_dd.visible = not is_agg
-            if self._cloud_labels:
-                self._cloud_dd.value = self._cloud_labels[self.state.cloud_index]
-            if self._sample_labels:
-                self._sample_dd.value = self._sample_labels[self.state.sample_index]
-            attempt_opts = self._attempt_options_for_sample(self.state.sample_index)
-            self._attempt_dd.options = attempt_opts
-            if self.state.attempt_idx is not None and str(self.state.attempt_idx) in attempt_opts:
-                self._attempt_dd.value = str(self.state.attempt_idx)
-            else:
-                self._attempt_dd.value = attempt_opts[0]
-            self._show_passed_cb.value = self.state.show_passed
-            self._show_failed_cb.value = self.state.show_failed
-
-        self._run_sync(_apply)
+        is_agg = self.state.layer == DiagnosticLayer.REGION_AGGREGATED.value
+        self._layer_dd.value = self.state.layer
+        self._geom_dd.value = self.state.geom_mode
+        self._cloud_dd.visible = is_agg
+        self._sample_dd.visible = not is_agg
+        self._attempt_dd.visible = not is_agg
+        if self._cloud_labels:
+            self._cloud_dd.value = self._cloud_labels[self.state.cloud_index]
+        if self._sample_labels:
+            self._sample_dd.value = self._sample_labels[self.state.sample_index]
+        attempt_opts = self._attempt_options_for_sample(self.state.sample_index)
+        self._attempt_dd.options = attempt_opts
+        if self.state.attempt_idx is not None and str(self.state.attempt_idx) in attempt_opts:
+            self._attempt_dd.value = str(self.state.attempt_idx)
+        else:
+            self._attempt_dd.value = attempt_opts[0]
+        self._show_passed_cb.value = self.state.show_passed
+        self._show_failed_cb.value = self.state.show_failed
 
     def _render_state_unlocked(
         self,
@@ -916,22 +1011,29 @@ class DiagnosticClientSession:
             cloud = self._data.region_clouds[cloud_index]
             world = self._data.nominal_worlds.get(cloud.scene_id)
             recipe = self._data.recipes_by_scene.get(cloud.scene_id)
-            with self._client.atomic():
-                if world is not None:
-                    q_all = self._data.nominal_q_by_scene[cloud.scene_id]
-                    _render_world(
-                        self._client,
-                        world,
-                        world.create_query(),
-                        q_all,
-                        geom_mode,
-                        self._asset_cache,
-                    )
-                    if recipe is not None and cloud.region_id in recipe.regions:
-                        reg_view = _region_to_view(
+            prepared_items: list[_PreparedGeometryItem] | None = None
+            warning_notes: tuple[str, ...] = ()
+            reg_views: tuple[RegionBoxView, ...] = ()
+            if world is not None:
+                q_all = self._data.nominal_q_by_scene[cloud.scene_id]
+                prepared_items, warning_notes = _prepare_world_render(
+                    world,
+                    world.create_query(),
+                    q_all,
+                    geom_mode,
+                    self._asset_cache,
+                )
+                if recipe is not None and cloud.region_id in recipe.regions:
+                    reg_views = (
+                        _region_to_view(
                             world, cloud.region_id, recipe.regions[cloud.region_id]
-                        )
-                        _render_regions(self._client, (reg_view,), None)
+                        ),
+                    )
+            with self._client.atomic():
+                if prepared_items is not None:
+                    _apply_prepared_world(self._client, prepared_items)
+                    if reg_views:
+                        _render_regions(self._client, reg_views, None)
                     else:
                         self._client.scene.remove_by_name("/overlays")
                 else:
@@ -949,7 +1051,7 @@ class DiagnosticClientSession:
                 f"**Aggregated:** `{cloud.scene_id}` / `{cloud.arm_id}` / `{cloud.region_id}`\n\n"
                 + _format_bucket_markdown(cloud.bucket_counts, cloud.top_colliding_objects)
             )
-            self._warning_md.content = _format_warning_banner(self._asset_cache, geom_mode)
+            self._warning_md.content = _format_warning_banner(warning_notes, geom_mode)
             self._status_md.content = ""
             return
 
@@ -964,44 +1066,44 @@ class DiagnosticClientSession:
             self._status_md.content = ""
             return
 
-        # Build candidate snapshot before committing state or touching the scene graph.
+        # Build candidate snapshot and geometry before committing state or touching the scene graph.
         self._status_md.content = "_Loading attempt snapshot..._"
         sample_id = self._sample_ids[sample_index]
         snap: AttemptSnapshot = build_attempt_snapshot(self._data, sample_id, attempt_idx)
+        prepared_items, warning_notes = _prepare_world_render(
+            snap.world,
+            snap.world.create_query(),
+            snap.q_all,
+            geom_mode,
+            self._asset_cache,
+        )
+        recipe = self._data.recipes_by_scene.get(snap.scene_id)
+        reg_views: tuple[RegionBoxView, ...] = ()
+        if recipe is not None:
+            sample_trace = self._data.samples_by_id[snap.sample_id]
+            active_region_ids = sorted(
+                {
+                    gt.region_id
+                    for gt in snap.trial.goal_trials
+                    if gt.region_id in recipe.regions
+                }
+                or {
+                    rid
+                    for seq in sample_trace.arm_region_sequences.values()
+                    for rid in seq
+                    if rid in recipe.regions
+                }
+            )
+            if active_region_ids:
+                reg_views = tuple(
+                    _region_to_view(snap.world, rid, recipe.regions[rid])
+                    for rid in active_region_ids
+                )
 
         with self._client.atomic():
-            _render_world(
-                self._client,
-                snap.world,
-                snap.world.create_query(),
-                snap.q_all,
-                geom_mode,
-                self._asset_cache,
-            )
-            recipe = self._data.recipes_by_scene.get(snap.scene_id)
-            if recipe is not None:
-                sample_trace = self._data.samples_by_id[snap.sample_id]
-                active_region_ids = sorted(
-                    {
-                        gt.region_id
-                        for gt in snap.trial.goal_trials
-                        if gt.region_id in recipe.regions
-                    }
-                    or {
-                        rid
-                        for seq in sample_trace.arm_region_sequences.values()
-                        for rid in seq
-                        if rid in recipe.regions
-                    }
-                )
-                if active_region_ids:
-                    reg_views = tuple(
-                        _region_to_view(snap.world, rid, recipe.regions[rid])
-                        for rid in active_region_ids
-                    )
-                    _render_regions(self._client, reg_views, None)
-                else:
-                    self._client.scene.remove_by_name("/overlays")
+            _apply_prepared_world(self._client, prepared_items)
+            if reg_views:
+                _render_regions(self._client, reg_views, None)
             else:
                 self._client.scene.remove_by_name("/overlays")
 
@@ -1022,7 +1124,7 @@ class DiagnosticClientSession:
             f"**Status:** {status_text}\n\n"
             + _format_bucket_markdown(snap.bucket_counts)
         )
-        self._warning_md.content = _format_warning_banner(self._asset_cache, geom_mode)
+        self._warning_md.content = _format_warning_banner(warning_notes, geom_mode)
         self._status_md.content = ""
 
     def _commit_candidate(
@@ -1043,12 +1145,22 @@ class DiagnosticClientSession:
             self._sync_widgets_to_state()
             self._error_md.content = ""
         except Exception as exc:
+            try:
+                self._render_state_unlocked(
+                    self.state.layer,
+                    self.state.geom_mode,
+                    self.state.cloud_index,
+                    self.state.sample_index,
+                    self.state.attempt_idx,
+                )
+            except Exception:
+                pass
             self._status_md.content = ""
             self._sync_widgets_to_state()
             self._error_md.content = f"**Error:** {exc}"
 
     def _on_sample_change(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             target_sample_idx = self._sample_label_to_idx.get(
@@ -1069,7 +1181,7 @@ class DiagnosticClientSession:
             )
 
     def _on_view_change(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             target_layer = str(self._layer_dd.value)
@@ -1093,7 +1205,7 @@ class DiagnosticClientSession:
             )
 
     def _on_point_visibility_change(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             try:
@@ -1135,7 +1247,6 @@ class SampleClientSession:
         self._data = data
         self._asset_cache = asset_cache
         self._lock = threading.Lock()
-        self._syncing = False
         self.state = _SampleSessionState()
 
         self._sample_labels = [
@@ -1187,15 +1298,14 @@ class SampleClientSession:
         self._goal_dd.on_update(self._on_goal_change)
 
         with self._lock:
-            self._load_index_unlocked(0)
-
-    def _run_sync(self, fn: Callable[[], None]) -> None:
-        prev = self._syncing
-        self._syncing = True
-        try:
-            fn()
-        finally:
-            self._syncing = prev
+            try:
+                self._load_index_unlocked(0)
+            except Exception as exc:
+                self._sync_widgets_to_state()
+                self._ik_status_md.content = (
+                    "_Initial sample failed to load. Select another sample._"
+                )
+                self._error_md.content = f"**Error:** {exc}"
 
     def _goal_options_for(self, snap: SampleSnapshot, arm_id: str) -> list[str]:
         num_goals = len(snap.goal_poses_world.get(arm_id, ()))
@@ -1207,50 +1317,81 @@ class SampleClientSession:
         return int(goal_selection)
 
     def _sync_widgets_to_state(self) -> None:
-        def _apply() -> None:
-            self._sample_dd.value = self._sample_labels[self.state.index]
-            self._prev_btn.disabled = self.state.index <= 0
-            self._next_btn.disabled = self.state.index >= len(self._data.entries) - 1
-            self._geom_dd.value = self.state.geom_mode
-            if self.state.snapshot is not None:
-                arm_ids = list(self.state.snapshot.world.arm_ids)
-                self._arm_dd.options = arm_ids
-                self._arm_dd.value = self.state.arm_id
-                goal_opts = self._goal_options_for(self.state.snapshot, self.state.arm_id)
-                self._goal_dd.options = goal_opts
-                self._goal_dd.value = (
-                    self.state.goal_selection
-                    if self.state.goal_selection in goal_opts
-                    else "initial_q"
-                )
+        self._sample_dd.value = self._sample_labels[self.state.index]
+        self._prev_btn.disabled = self.state.index <= 0
+        self._next_btn.disabled = self.state.index >= len(self._data.entries) - 1
+        self._geom_dd.value = self.state.geom_mode
+        if self.state.snapshot is not None:
+            arm_ids = list(self.state.snapshot.world.arm_ids)
+            self._arm_dd.options = arm_ids
+            self._arm_dd.value = self.state.arm_id
+            goal_opts = self._goal_options_for(self.state.snapshot, self.state.arm_id)
+            self._goal_dd.options = goal_opts
+            self._goal_dd.value = (
+                self.state.goal_selection
+                if self.state.goal_selection in goal_opts
+                else "initial_q"
+            )
 
-        self._run_sync(_apply)
+    def _restore_previous_scene_unlocked(self) -> None:
+        """Best-effort re-render of the last committed snapshot after a mid-render failure."""
+        snap = self.state.snapshot
+        query = self.state.query
+        q_all = self.state.q_all
+        if snap is None or query is None or q_all is None:
+            return
+        goal_idx = self._selected_goal_idx(self.state.goal_selection)
+        items, warning_notes = _prepare_world_render(
+            snap.world,
+            query,
+            q_all,
+            self.state.geom_mode,
+            self._asset_cache,
+        )
+        with self._client.atomic():
+            _render_goal_frames(
+                self._client,
+                snap,
+                selected_arm_id=self.state.arm_id,
+                selected_goal_idx=goal_idx,
+            )
+            _apply_prepared_world(self._client, items)
+        self._warning_md.content = _format_warning_banner(
+            warning_notes, self.state.geom_mode
+        )
 
     def _load_index_unlocked(self, target_idx: int) -> None:
         idx = max(0, min(len(self._data.entries) - 1, target_idx))
         self._ik_status_md.content = "_Loading sample..._"
-        # Load candidate snapshot before committing any state changes.
+        # Load candidate snapshot and prepare geometry before mutating scene or state.
         snap = load_sample_snapshot(self._data.entries[idx])
         query = snap.world.create_query()
         q_all = snap.initial_q_all.copy()
         arm_ids = list(snap.world.arm_ids)
         arm_id = arm_ids[0] if arm_ids else "(none)"
+        items, warning_notes = _prepare_world_render(
+            snap.world,
+            query,
+            q_all,
+            self.state.geom_mode,
+            self._asset_cache,
+        )
 
-        with self._client.atomic():
-            _render_goal_frames(
-                self._client,
-                snap,
-                selected_arm_id=arm_id,
-                selected_goal_idx=None,
-            )
-            _render_world(
-                self._client,
-                snap.world,
-                query,
-                q_all,
-                self.state.geom_mode,
-                self._asset_cache,
-            )
+        try:
+            with self._client.atomic():
+                _render_goal_frames(
+                    self._client,
+                    snap,
+                    selected_arm_id=arm_id,
+                    selected_goal_idx=None,
+                )
+                _apply_prepared_world(self._client, items)
+        except Exception:
+            try:
+                self._restore_previous_scene_unlocked()
+            except Exception:
+                pass
+            raise
 
         self.state.index = idx
         self.state.snapshot = snap
@@ -1268,7 +1409,7 @@ class SampleClientSession:
         )
         self._ik_status_md.content = "_Showing `initial_q`._"
         self._warning_md.content = _format_warning_banner(
-            self._asset_cache, self.state.geom_mode
+            warning_notes, self.state.geom_mode
         )
         self._error_md.content = ""
 
@@ -1291,21 +1432,28 @@ class SampleClientSession:
                 q_all[arm.q_slice] = q_sol
             status_md = f"**{arm_id} goal {goal_idx}:** {status}"
 
-        with self._client.atomic():
-            _render_goal_frames(
-                self._client,
-                snap,
-                selected_arm_id=arm_id,
-                selected_goal_idx=goal_idx,
-            )
-            _render_world(
-                self._client,
-                snap.world,
-                query,
-                q_all,
-                self.state.geom_mode,
-                self._asset_cache,
-            )
+        items, warning_notes = _prepare_world_render(
+            snap.world,
+            query,
+            q_all,
+            self.state.geom_mode,
+            self._asset_cache,
+        )
+        try:
+            with self._client.atomic():
+                _render_goal_frames(
+                    self._client,
+                    snap,
+                    selected_arm_id=arm_id,
+                    selected_goal_idx=goal_idx,
+                )
+                _apply_prepared_world(self._client, items)
+        except Exception:
+            try:
+                self._restore_previous_scene_unlocked()
+            except Exception:
+                pass
+            raise
 
         self.state.arm_id = arm_id
         self.state.goal_selection = goal_selection
@@ -1313,40 +1461,48 @@ class SampleClientSession:
         self._sync_widgets_to_state()
         self._ik_status_md.content = status_md
         self._warning_md.content = _format_warning_banner(
-            self._asset_cache, self.state.geom_mode
+            warning_notes, self.state.geom_mode
         )
         self._error_md.content = ""
 
     def _on_sample_dropdown(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             target_idx = self._label_to_index.get(str(self._sample_dd.value), self.state.index)
-            if target_idx == self.state.index:
+            if target_idx == self.state.index and self.state.snapshot is not None:
                 return
             try:
                 self._load_index_unlocked(target_idx)
             except Exception as exc:
                 self._sync_widgets_to_state()
-                self._ik_status_md.content = "_Showing previous valid sample._"
+                self._ik_status_md.content = (
+                    "_Showing previous valid sample._"
+                    if self.state.snapshot is not None
+                    else "_No valid sample loaded._"
+                )
                 self._error_md.content = f"**Error:** {exc}"
 
     def _on_step(self, event: Any, delta: int) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             target_idx = max(0, min(len(self._data.entries) - 1, self.state.index + delta))
-            if target_idx == self.state.index:
+            if target_idx == self.state.index and self.state.snapshot is not None:
                 return
             try:
                 self._load_index_unlocked(target_idx)
             except Exception as exc:
                 self._sync_widgets_to_state()
-                self._ik_status_md.content = "_Showing previous valid sample._"
+                self._ik_status_md.content = (
+                    "_Showing previous valid sample._"
+                    if self.state.snapshot is not None
+                    else "_No valid sample loaded._"
+                )
                 self._error_md.content = f"**Error:** {exc}"
 
     def _on_geom_change(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             snap = self.state.snapshot
@@ -1355,27 +1511,34 @@ class SampleClientSession:
             if snap is None or query is None or q_all is None:
                 return
             target_mode = str(self._geom_dd.value)
+            scene_touched = False
             try:
+                items, warning_notes = _prepare_world_render(
+                    snap.world,
+                    query,
+                    q_all,
+                    target_mode,
+                    self._asset_cache,
+                )
+                scene_touched = True
                 with self._client.atomic():
-                    _render_world(
-                        self._client,
-                        snap.world,
-                        query,
-                        q_all,
-                        target_mode,
-                        self._asset_cache,
-                    )
+                    _apply_prepared_world(self._client, items)
                 self.state.geom_mode = target_mode
                 self._warning_md.content = _format_warning_banner(
-                    self._asset_cache, self.state.geom_mode
+                    warning_notes, self.state.geom_mode
                 )
                 self._error_md.content = ""
             except Exception as exc:
+                if scene_touched:
+                    try:
+                        self._restore_previous_scene_unlocked()
+                    except Exception:
+                        pass
                 self._sync_widgets_to_state()
                 self._error_md.content = f"**Error:** {exc}"
 
     def _on_arm_change(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             try:
@@ -1386,7 +1549,7 @@ class SampleClientSession:
                 self._error_md.content = f"**Error:** {exc}"
 
     def _on_goal_change(self, event: Any) -> None:
-        if _guarded_event(event, self._syncing):
+        if _guarded_event(event):
             return
         with self._lock:
             try:
@@ -1445,29 +1608,52 @@ def run_viser_server(
 
     asset_cache = MeshAssetCache()
     sessions: dict[int, Any] = {}
+    pending_clients: set[int] = set()
+    disconnected_clients: set[int] = set()
     sessions_lock = threading.Lock()
     server = viser.ViserServer(host=config.host, port=config.port)
 
-    @server.on_client_connect
-    def _on_connect(client: Any) -> None:
-        session: Any
-        if recipe_data is not None:
-            session = mount_recipe_session(client, recipe_data, asset_cache)
-        elif diagnostic_data is not None:
-            session = mount_diagnostic_session(
-                client, diagnostic_data, config.diagnostic_layer, asset_cache
-            )
-        elif sample_data is not None:
-            session = mount_sample_session(client, sample_data, asset_cache)
-        else:
-            return
-        with sessions_lock:
-            sessions[client.client_id] = session
-
     @server.on_client_disconnect
     def _on_disconnect(client: Any) -> None:
+        cid = client.client_id
         with sessions_lock:
-            sessions.pop(client.client_id, None)
+            sessions.pop(cid, None)
+            if cid in pending_clients:
+                pending_clients.discard(cid)
+                disconnected_clients.add(cid)
+
+    @server.on_client_connect
+    def _on_connect(client: Any) -> None:
+        cid = client.client_id
+        with sessions_lock:
+            disconnected_clients.discard(cid)
+            pending_clients.add(cid)
+        session: Any
+        try:
+            if recipe_data is not None:
+                session = mount_recipe_session(client, recipe_data, asset_cache)
+            elif diagnostic_data is not None:
+                session = mount_diagnostic_session(
+                    client, diagnostic_data, config.diagnostic_layer, asset_cache
+                )
+            elif sample_data is not None:
+                session = mount_sample_session(client, sample_data, asset_cache)
+            else:
+                with sessions_lock:
+                    pending_clients.discard(cid)
+                    disconnected_clients.discard(cid)
+                return
+        except Exception:
+            with sessions_lock:
+                pending_clients.discard(cid)
+                disconnected_clients.discard(cid)
+            raise
+        with sessions_lock:
+            if cid in disconnected_clients:
+                disconnected_clients.discard(cid)
+                return
+            pending_clients.discard(cid)
+            sessions[cid] = session
 
     try:
         while True:
@@ -1477,4 +1663,6 @@ def run_viser_server(
     finally:
         with sessions_lock:
             sessions.clear()
+            pending_clients.clear()
+            disconnected_clients.clear()
         server.stop()
